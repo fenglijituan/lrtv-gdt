@@ -241,7 +241,7 @@ function UsersTab() {
               <select className="field" value={nd} onChange={(e) => setNd(e.target.value)}>{DEPARTMENTS.map((d) => <option key={d}>{d}</option>)}</select></label>
             <div className="mt-4 flex justify-end gap-2">
               <button onClick={() => setAddOpen(false)} className="rounded-xl bg-white/8 px-4 py-2 text-[12.5px] font-bold text-slate-300">取消</button>
-              <button onClick={() => { const err = app.adminAddUser(nn, nd); if (err) app.toast(err, "err"); else { setAddOpen(false); setNn(""); } }} className="grad-brand rounded-xl px-4 py-2 text-[12.5px] font-bold text-white">创建</button>
+              <button onClick={async () => { const err = await app.adminAddUser(nn, nd); if (err) app.toast(err, "err"); else { setAddOpen(false); setNn(""); } }} className="grad-brand rounded-xl px-4 py-2 text-[12.5px] font-bold text-white">创建</button>
             </div>
           </div>
         </div>
@@ -361,7 +361,7 @@ function MonitorTab() {
           <div className="mt-1.5 space-y-1">
             {app.callLogs.slice(0, 5).map((c) => (
               <div key={c.id} className="flex items-center justify-between rounded-lg bg-white/[0.04] px-2.5 py-1.5 font-mono text-[10.5px]">
-                <span className="text-slate-400">{c.dir} · {c.peer}</span>
+                <span className="text-slate-400">{c.type === "audio" ? "语音" : "视频"} · {c.peer}</span>
                 <span className="text-slate-600">{c.type} {String(Math.floor(c.dur / 60)).padStart(2, "0")}:{String(c.dur % 60).padStart(2, "0")}</span>
               </div>
             ))}
@@ -632,7 +632,7 @@ function BackupTab() {
                   <div className="text-[13px] font-bold text-slate-200">gdt_backup_{new Date(b.time).toISOString().slice(0, 10)}_{b.id.slice(0, 5)}.sqlite {b.auto && <span className="ml-1 rounded bg-white/8 px-1 text-[9.5px] text-slate-500">自动</span>}</div>
                   <div className="font-mono text-[10.5px] text-slate-600">{timeLabel(b.time)} · {b.size}</div>
                 </div>
-                <button onClick={() => { downloadText(`gdt_backup_${b.id.slice(0, 6)}.txt`, "【广电通数据库快照（演示占位文件）】"); app.toast("备份文件已开始下载", "ok"); }} className="rounded-lg border border-white/10 p-2 text-slate-400 transition hover:text-brandv hover:border-white/25"><IDownload size={13} /></button>
+                <button onClick={() => app.deleteBackup(b.id)} title="删除该快照" className="rounded-lg border border-white/10 p-2 text-slate-400 transition hover:text-red-400 hover:border-red-400/40"><IClose size={13} /></button>
                 <button onClick={() => app.restoreBackup(b.id)} className="rounded-lg border border-white/10 p-2 text-slate-400 transition hover:text-emerald-400 hover:border-emerald-400/40"><IRefresh size={13} /></button>
               </div>
             ))}

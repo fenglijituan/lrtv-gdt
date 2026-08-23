@@ -1,8 +1,9 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import type { Group, Message, User } from "../types";
 import { useApp } from "../store";
-import { Avatar } from "./ui";
+import { Avatar, BlobImg, useBlobUrl } from "./ui";
 import { EMOJIS, EmojiGlyph } from "../icons";
+import { blobUrl } from "../net";
 import {
   IAt, ICam, IClose, ICopy, IDownload, IFile, IFileAudio, IFileDoc, IFilePdf, IFileSheet,
   IFileZip, IForward, IImage, ILocation, IMic, IMore, IPause, IPhone, IPin, IBellOff,
@@ -32,24 +33,23 @@ const FileIcon = ({ name, mime, size = 30 }: { name: string; mime: string; size?
   return <span className={cls}><Ic size={size} /></span>;
 };
 
-/* ---------- 语音条 ---------- */
+/* ---------- 语音条（真实音频播放） ---------- */
 const VoiceBar = ({ m, isMe }: { m: Message; isMe: boolean }) => {
+  const src = useBlobUrl(m.fileMeta?.idb);
+  const audioRef = useRef<HTMLAudioElement>(null);
   const [playing, setPlaying] = useState(false);
   const [prog, setProg] = useState(0);
   const dur = m.duration || 5;
-  useEffect(() => {
-    if (!playing) return;
-    const iv = window.setInterval(() => {
-      setProg((p) => {
-        if (p >= 100) { setPlaying(false); return 0; }
-        return p + 100 / (dur * 20);
-      });
-    }, 50);
-    return () => clearInterval(iv);
-  }, [playing, dur]);
   const bars = [10, 16, 22, 15, 9];
   return (
-    <button onClick={() => setPlaying((p) => !p)} className={`flex min-w-[140px] items-center gap-2.5 py-1 text-left ${isMe ? "text-white" : "text-ink dark:text-slate-100"}`}>
+    <button onClick={() => {
+      const a = audioRef.current; if (!a) return;
+      if (playing) { a.pause(); setPlaying(false); }
+      else a.play().then(() => setPlaying(true)).catch(() => undefined);
+    }} className={`flex min-w-[140px] items-center gap-2.5 py-1 text-left ${isMe ? "text-white" : "text-ink dark:text-slate-100"}`}>
+      <audio ref={audioRef} src={src || undefined} className="hidden"
+        onTimeUpdate={(e) => setProg(Math.min(100, ((e.target as HTMLAudioElement).currentTime / dur) * 100))}
+        onEnded={() => { setPlaying(false); setProg(0); }} />
       <span className={`flex h-8 w-8 items-center justify-center rounded-full ${isMe ? "bg-white/20" : "grad-soft text-brandv"}`}>
         {playing ? <IPause size={15} /> : <IPlay size={15} />}
       </span>
@@ -68,7 +68,7 @@ const VoiceBar = ({ m, isMe }: { m: Message; isMe: boolean }) => {
 const LocCard = ({ m, isMe }: { m: Message; isMe: boolean }) => {
   const { toast } = useApp();
   return (
-    <button onClick={() => toast("已在地图应用中打开位置（演示）", "info")} className="block w-[240px] overflow-hidden rounded-lg text-left">
+    <button onClick={() => { window.open(`https://uri.amap.com/marker?position=${m.loc?.lng},${m.loc?.lat}&name=${encodeURIComponent(m.loc?.label || "广电通位置")}`, "_blank"); toast("已在高德地图中打开该位置", "ok"); }} className="block w-[240px] overflow-hidden rounded-lg text-left">
       <div className={`px-3 py-2.5 ${isMe ? "bg-white/10" : "bg-slate-50 dark:bg-night3/60"}`}>
         <div className={`text-[13.5px] font-bold ${isMe ? "text-white" : "text-ink dark:text-slate-100"}`}>{m.loc?.label}</div>
         <div className={`mt-0.5 font-mono text-[11px] ${isMe ? "text-white/70" : "text-slate-400"}`}>{m.loc?.lat.toFixed(4)}, {m.loc?.lng.toFixed(4)}</div>
@@ -124,8 +124,37 @@ export default function ChatWindow({ convId, onPreviewImage, onForward, onShowPr
   const fileInput = useRef<HTMLInputElement>(null);
   const vidInput = useRef<HTMLInputElement>(null);
   const stickerInput = useRef<HTMLInputElement>(null);
+  const recRef = useRef<MediaRecorder | null>(null);
+  const recStreamRef = useRef<MediaStream | null>(null);
+  const chunksRef = useRef<Blob[]>([]);
+
+  /* 打开录音弹窗时申请麦克风并开始真实录音 */
+  useEffect(() => {
+    if (!recOpen) return;
+    let dead = false;
+    (async () => {
+      try {
+        const st = await navigator.mediaDevices.getUserMedia({ audio: true });
+        if (dead) { st.getTracks().forEach((t) => t.stop()); return; }
+        recStreamRef.current = st;
+        const mr = new MediaRecorder(st);
+        chunksRef.current = [];
+        mr.ondataavailable = (e) => { if (e.data.size) chunksRef.current.push(e.data); };
+        mr.start();
+        recRef.current = mr;
+      } catch {
+        if (!dead) { app.toast("无法访问麦克风，录音已取消", "err"); setRecOpen(false); }
+      }
+    })();
+    return () => { dead = true; };
+  }, [recOpen]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const draft = myMeta.draft || "";
+
+  /* 正在输入事件（真实广播给对端会话） */
+  useEffect(() => {
+    if (draft && taRef.current === document.activeElement) app.sendTyping(convId);
+  }, [draft, convId]); // eslint-disable-line react-hooks/exhaustive-deps
   const isGroup = !!group;
   const memberNames = useMemo(() => (group ? group.memberIds.map((id) => users.find((u) => u.id === id)?.name || "").filter(Boolean) : []), [group, users]);
 
@@ -184,29 +213,20 @@ export default function ChatWindow({ convId, onPreviewImage, onForward, onShowPr
     requestAnimationFrame(autoGrow);
   };
 
-  const sendFiles = (files: FileList | File[], kind?: "image" | "video" | "file") => {
+  /* 真实文件发送：FileReader 真实读取进度 → IndexedDB 落盘 → 广播消息 */
+  const sendFiles = async (files: FileList | File[], kind?: "image" | "video" | "file") => {
     const arr = Array.from(files);
     if (!arr.length) return;
     for (const f of arr) {
-      if (f.size > MAX_FILE_MB * 1048576) { app.toast(`「${f.name}」超过 1GB 限制，拒绝发送`, "err"); continue; }
-      const isImg = kind === "image" || f.type.startsWith("image/");
-      const isVid = kind === "video" || f.type.startsWith("video/");
-      const type = isImg ? "image" : isVid ? "video" : "file";
-      const push = () => send(convId, {
-        type, text: type === "file" ? "" : f.name.replace(/\.[^.]+$/, ""),
-        fileMeta: { name: f.name, size: f.size, mime: f.type || "application/octet-stream", url: URL.createObjectURL(f) },
-      });
-      if (f.size > 20 * 1048576) {
-        /* 大文件模拟进度 */
-        setUploading({ name: f.name, pct: 0 });
-        let pct = 0;
-        const iv = window.setInterval(() => {
-          pct = Math.min(100, pct + 7 + Math.random() * 12);
-          setUploading({ name: f.name, pct });
-          if (pct >= 100) { clearInterval(iv); setTimeout(() => { setUploading(null); push(); app.toast(`「${f.name}」已通过内网直传发送`, "ok"); }, 250); }
-        }, 120);
-      } else push();
+      if (f.size > MAX_FILE_MB * 1048576) { app.toast(`「${f.name}」超过 1GB 上限，已拒绝发送`, "err"); continue; }
+      const type = kind === "image" || f.type.startsWith("image/") ? "image" : kind === "video" || f.type.startsWith("video/") ? "video" : "file";
+      setUploading({ name: f.name, pct: 0 });
+      try {
+        await app.sendFile(convId, f, type, (pct) => setUploading({ name: f.name, pct }));
+        app.toast(`「${f.name}」已发送`, "ok");
+      } catch { app.toast(`「${f.name}」写入本地存储失败`, "err"); }
     }
+    setUploading(null);
   };
 
   const onKey = (e: React.KeyboardEvent) => {
@@ -225,17 +245,7 @@ export default function ChatWindow({ convId, onPreviewImage, onForward, onShowPr
   const canRecall = (m: Message) => (m.senderId === me!.id && Date.now() - m.time < 2 * 60e3) || me!.role === "super";
   const isFav = (id: string) => favorites.some((f) => f.msgId === id && f.by === me!.id);
 
-  const download = (m: Message) => {
-    const fm = m.fileMeta!;
-    if (fm.url && !fm.seed) {
-      const a = document.createElement("a"); a.href = fm.url; a.download = fm.name; a.click();
-    } else {
-      const blob = new Blob([`【广电通演示文件】\n文件名：${fm.name}\n大小：${fmtSize(fm.size)}\n说明：演示环境中的占位内容，实际部署时通过内网 P2P 直传下载完整文件。`], { type: "text/plain;charset=utf-8" });
-      const a = document.createElement("a"); a.href = URL.createObjectURL(blob); a.download = fm.name.replace(/\.[^.]+$/, "") + ".txt"; a.click();
-      setTimeout(() => URL.revokeObjectURL(a.href), 3000);
-    }
-    app.toast(`开始下载「${fm.name}」`, "ok");
-  };
+  const download = (m: Message) => { app.downloadFile(m); };
 
   /* ================= 渲染 ================= */
   const rows: React.ReactNode[] = [];
@@ -274,11 +284,13 @@ export default function ChatWindow({ convId, onPreviewImage, onForward, onShowPr
     const body = (() => {
       switch (m.type) {
         case "image":
-          return <img src={m.fileMeta?.url} alt={m.fileMeta?.name} onClick={() => onPreviewImage(m.fileMeta!.url!)} className="max-h-[240px] max-w-[240px] cursor-zoom-in rounded-lg object-cover shadow-sm transition hover:brightness-95" />;
+          return <BlobImg idb={m.fileMeta?.idb} url={m.fileMeta?.url} alt={m.fileMeta?.name}
+            onClick={() => { if (m.fileMeta?.idb) blobUrl(m.fileMeta.idb).then((u) => u && onPreviewImage(u)); else if (m.fileMeta?.url) onPreviewImage(m.fileMeta.url); }}
+            className="max-h-[240px] max-w-[240px] cursor-zoom-in rounded-lg object-cover shadow-sm transition hover:brightness-95" />;
         case "video":
           return (
             <button onClick={() => onVideo(m)} className="group relative block overflow-hidden rounded-lg">
-              <img src={m.fileMeta?.url} alt="" className="h-[150px] w-[230px] object-cover" />
+              <BlobImg idb={m.fileMeta?.idb} url={m.fileMeta?.url} className="h-[150px] w-[230px] object-cover" />
               <span className="absolute inset-0 flex items-center justify-center bg-black/25 transition group-hover:bg-black/35">
                 <span className="flex h-11 w-11 items-center justify-center rounded-full bg-white/90 text-slate-800 shadow-lg transition group-hover:scale-110"><IPlay size={20} /></span>
               </span>
@@ -508,10 +520,10 @@ export default function ChatWindow({ convId, onPreviewImage, onForward, onShowPr
             </div>
           ) : (
             <div className="grid grid-cols-4 gap-2">
-              {[...STICKERS, ...customStickers].map((s, i) => (
-                <button key={i} onClick={() => { send(convId, { type: "image", text: "贴图", fileMeta: { name: `贴图${i + 1}.png`, size: 102400, mime: "image/png", url: s } }); setEmojiOpen(null); }}
+              {[...STICKERS, ...customStickers.map((u, i) => ({ k: `自定义${i + 1}`, url: u }))].map((s, i) => (
+                <button key={i} title={s.k} onClick={() => { send(convId, { type: "image", text: s.k, fileMeta: { name: `${s.k}.png`, size: 102400, mime: "image/png", url: s.url } }); setEmojiOpen(null); }}
                   className="overflow-hidden rounded-lg border border-slate-100 transition hover:scale-105 dark:border-night3">
-                  <img src={s} alt="" className="h-[68px] w-full object-cover" />
+                  <img src={s.url} alt={s.k} className="h-[68px] w-full object-cover" />
                 </button>
               ))}
               <button onClick={() => stickerInput.current?.click()} className="flex h-[68px] flex-col items-center justify-center gap-1 rounded-lg border border-dashed border-slate-300 text-slate-400 transition hover:border-brandv hover:text-brandv dark:border-night3">
@@ -541,9 +553,24 @@ export default function ChatWindow({ convId, onPreviewImage, onForward, onShowPr
               ))}
             </div>
             <div className="mt-5 flex justify-center gap-3">
-              <button onClick={() => setRecOpen(false)} className="rounded-xl bg-slate-100 px-5 py-2 text-[13.5px] font-bold text-slate-500 hoverable dark:bg-night3 dark:text-slate-300">取消</button>
-              <button onClick={() => { if (recSec < 1) { app.toast("录音时间太短", "warn"); return; } send(convId, { type: "voice", text: "", duration: recSec }); setRecOpen(false); }}
-                className="grad-brand rounded-xl px-6 py-2 text-[13.5px] font-bold text-white shadow-md">发送语音</button>
+              <button onClick={() => {
+                const mr = recRef.current;
+                recStreamRef.current?.getTracks().forEach((t) => t.stop());
+                if (mr && mr.state !== "inactive") mr.stop();
+                recRef.current = null; setRecOpen(false);
+              }} className="rounded-xl bg-slate-100 px-5 py-2 text-[13.5px] font-bold text-slate-500 hoverable dark:bg-night3 dark:text-slate-300">取消</button>
+              <button onClick={() => {
+                if (recSec < 1) { app.toast("录音时间太短", "warn"); return; }
+                const mr = recRef.current; const rs = recStreamRef.current; const sec = recSec;
+                const finish = () => {
+                  rs?.getTracks().forEach((t) => t.stop());
+                  const blob = new Blob(chunksRef.current, { type: "audio/webm" });
+                  if (blob.size) { app.sendVoice(convId, blob, sec); app.toast("语音已发送", "ok"); }
+                  setRecOpen(false);
+                };
+                if (mr && mr.state !== "inactive") { mr.onstop = finish; mr.stop(); } else finish();
+                recRef.current = null;
+              }} className="grad-brand rounded-xl px-6 py-2 text-[13.5px] font-bold text-white shadow-md">发送语音</button>
             </div>
           </div>
         </div>

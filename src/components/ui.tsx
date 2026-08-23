@@ -1,7 +1,33 @@
-import React, { useEffect } from "react";
+import React, { useEffect, useState } from "react";
 import type { Group, User } from "../types";
 import { hueBg } from "../data";
-import { IClose } from "../icons";
+import { blobUrl } from "../net";
+import { IClose, IImage } from "../icons";
+
+/* ---------- 真实二进制媒体：从 IndexedDB 解析 Blob URL ---------- */
+export function useBlobUrl(idb?: string): string | null {
+  const [url, setUrl] = useState<string | null>(null);
+  useEffect(() => {
+    let on = true;
+    if (idb) blobUrl(idb).then((u) => { if (on) setUrl(u); });
+    return () => { on = false; };
+  }, [idb]);
+  return url;
+}
+
+export const BlobImg = ({ idb, url, className, onClick, alt }: { idb?: string; url?: string; className?: string; onClick?: () => void; alt?: string }) => {
+  const u = useBlobUrl(idb);
+  const src = u || url;
+  if (!src) return <span className={`flex items-center justify-center bg-slate-100 text-slate-300 dark:bg-night3 dark:text-slate-600 ${className || ""}`}><IImage size={22} /></span>;
+  return <img src={src} alt={alt || ""} className={className} onClick={onClick} loading="lazy" />;
+};
+
+export const BlobVideo = ({ idb, url, className, poster, controls = true }: { idb?: string; url?: string; className?: string; poster?: string; controls?: boolean }) => {
+  const u = useBlobUrl(idb);
+  const src = u || url;
+  if (!src) return <span className={`flex items-center justify-center bg-slate-100 text-[11px] text-slate-400 dark:bg-night3 ${className || ""}`}>视频数据加载中…</span>;
+  return <video src={src} poster={poster} controls={controls} className={className} playsInline />;
+};
 
 export const Avatar = ({
   user, group, size = 40, dot, className = "",

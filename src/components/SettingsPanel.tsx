@@ -52,8 +52,8 @@ export default function SettingsPanel({ onClose }: { onClose: () => void }) {
     app.toast("个人资料已保存", "ok");
   };
 
-  const savePw = () => {
-    const err = app.changePassword(pwForm.old, pwForm.n1, pwForm.n2);
+  const savePw = async () => {
+    const err = await app.changePassword(pwForm.old, pwForm.n1, pwForm.n2);
     if (err) { setPwErr(err); return; }
     setPwErr(null); setPwForm({ old: "", n1: "", n2: "" });
     app.toast("密码修改成功", "ok");

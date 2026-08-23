@@ -177,7 +177,10 @@ function Workbench() {
       {search && <SearchModal onClose={() => setSearch(false)} onJump={(cid) => openConv(cid)} />}
       {createGroup && <CreateGroupModal onClose={() => setCreateGroup(false)} onCreated={(cid) => { setCreateGroup(false); openConv(cid); }} />}
       {settingsOpen && <SettingsPanel onClose={() => setSettingsOpen(false)} />}
-      {adminGate && <AdminGate onClose={() => setAdminGate(false)} onPass={() => { setAdminGate(false); setAdminOpen(true); }} />}
+      {adminGate && <AdminGate onClose={() => setAdminGate(false)} onPass={() => {
+        if (app.me!.role === "user") { app.toast("普通用户无管理权限", "err"); app.pushLog("warn", `用户「${app.me!.name}」尝试访问管理后台被拒绝`); return; }
+        setAdminGate(false); setAdminOpen(true);
+      }} />}
       {adminOpen && <AdminPanel onClose={() => setAdminOpen(false)} />}
       <CallUI />
       <Toasts />
@@ -204,17 +207,17 @@ function EmptyDesk({ onPick }: { onPick: () => void }) {
       </svg>
       <div className="relative mt-5 text-center">
         <div className="text-[19px] font-black text-ink dark:text-slate-100">选择一个会话开始沟通</div>
-        <p className="mt-1.5 max-w-[340px] text-[13px] leading-relaxed text-slate-400">
-          本机节点已加入局域网 Mesh 网络，消息与文件 P2P 直传。<br />按 <kbd className="rounded-md border border-slate-300 bg-white px-1.5 font-mono text-[11px] shadow-sm dark:border-night3 dark:bg-night2">Ctrl + Shift + M</kbd> 可唤出管理后台。
+        <p className="mt-1.5 max-w-[360px] text-[13px] leading-relaxed text-slate-400">
+          再开一个窗口注册另一个账号，即可与本会话实时互发消息、文件，<br />并拨打真实的音视频电话。按 <kbd className="rounded-md border border-slate-300 bg-white px-1.5 font-mono text-[11px] shadow-sm dark:border-night3 dark:bg-night2">Ctrl + Shift + M</kbd> 可唤出管理后台。
         </p>
         <button onClick={onPick} className="grad-brand mt-5 inline-flex items-center gap-1.5 rounded-xl px-5 py-2.5 text-[13.5px] font-bold text-white shadow-lg shadow-indigo-500/25 transition hover:scale-[1.03]">
           打开通讯录<IChevR size={15} />
         </button>
       </div>
       <div className="relative mt-8 flex items-center gap-4 font-mono text-[10.5px] text-slate-400/80">
-        <span className="flex items-center gap-1.5"><IWifi size={13} /> {app.users.filter((u) => u.online).length} 节点在线</span>
-        <span className="flex items-center gap-1.5"><IShield size={13} /> 端到端局域网直连</span>
-        <span className="flex items-center gap-1.5"><ICheck size={13} /> KV 同步正常</span>
+        <span className="flex items-center gap-1.5"><IWifi size={13} /> 实时会话 {app.sessions.length + 1} 个</span>
+        <span className="flex items-center gap-1.5"><IShield size={13} /> 在线用户 {app.users.filter((u) => u.online).length} 人</span>
+        <span className="flex items-center gap-1.5"><ICheck size={13} /> 消息 {app.messages.length} 条已落盘</span>
       </div>
     </div>
   );

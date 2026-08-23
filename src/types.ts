@@ -62,6 +62,7 @@ export interface FileMeta {
   size: number;
   mime: string;
   url?: string;
+  idb?: string;
   seed?: boolean;
 }
 

@@ -1,789 +1,954 @@
-import React, { createContext, useContext, useEffect, useMemo, useRef, useState, useCallback } from "react";
+/**
+ * 广电通 · 全局状态（真实运行时，无任何模拟数据）
+ * 数据真实存储在 localStorage（结构化数据）+ IndexedDB（文件二进制），
+ * 多个窗口/会话通过 BroadcastChannel 实时互联：消息、已读回执、正在输入、
+ * 在线状态（心跳）、强制下线、WebRTC 信令全部走真实事件。
+ */
+import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
 import type {
-  BackupEntry, CallState, ConvMeta, Favorite, Group, LogEntry, Message, Settings,
-  SysConfig, Toast, User,
+  BackupEntry, CallState, ConvMeta, DeviceType, Favorite, Group, LogEntry, Message, MsgType,
+  Settings, SysConfig, Toast, User,
 } from "./types";
 import {
-  GROUP_POOL, GROUP_POOL_REACT, IMG, LOG_POOL, REPLY_POOL, SEED_GROUPS, SEED_USERS,
-  bootstrapForNewUser, dmId, gId, seedMessages, uid,
-} from "./data";
+  RtcCall, bus, hashPw, loadDB, playDing, putBlob, getBlob, saveDB, saveDBNow, uid,
+  type DB, type PeerInfo,
+} from "./net";
+import { dmId, gId, fmtSize } from "./data";
 
+export { THEME_COLORS } from "./data";
 export const ADMIN_PASSWORD = "Slrtvstx123";
 
-const LS = {
-  accounts: "gdt_accounts_v1",
-  token: "gdt_token_v1",
-  settings: "gdt_settings_v1",
-  sys: "gdt_sys_v1",
-  backups: "gdt_backups_v1",
-  autofill: "gdt_autofill_v1",
+const SESS_KEY = "gdt_sess";
+const AUTO_KEY = "gdt_auto";
+const SETTINGS_KEY = "gdt_settings";
+const SNAP_KEY = "gdt_snaps";
+
+const defSettings: Settings = {
+  theme: "system", fontSize: "m", sound: true, ringtone: "default", notify: true, notifyPreview: true,
+  autoStart: false, lang: "zh",
+  shortcuts: { screenshot: "Ctrl+Alt+A", sendFile: "Ctrl+Alt+F", admin: "Ctrl+Shift+M", search: "Ctrl+Shift+F" },
 };
 
-const DEFAULT_SETTINGS: Settings = {
-  theme: "light", fontSize: "m", sound: true, ringtone: "默认提示音", notify: true,
-  notifyPreview: true, autoStart: true, lang: "zh",
-  shortcuts: { screenshot: "Ctrl + Shift + A", sendFile: "Ctrl + Shift + F", admin: "Ctrl + Shift + M", search: "Ctrl + F" },
-};
-const DEFAULT_SYS: SysConfig = {
-  expireHours: 12, fileThresholdMB: 10, registerOpen: true, maxGroupMembers: 200,
-  themeColor: "bluepurple", welcome: "欢迎使用广电通，局域网沟通从未如此简单。", adminAutofill: true,
+const loadSettings = (): Settings => {
+  try { return { ...defSettings, ...JSON.parse(localStorage.getItem(SETTINGS_KEY) || "{}") }; } catch { return defSettings; }
 };
 
-export const THEME_COLORS: Record<string, { a: string; b: string; label: string }> = {
-  bluepurple: { a: "#667eea", b: "#764ba2", label: "蓝紫" },
-  ocean: { a: "#2f80ed", b: "#00b4d8", label: "海蓝" },
-  sunset: { a: "#f56565", b: "#dd6b20", label: "霞红" },
-  pine: { a: "#10b981", b: "#0d9488", label: "松绿" },
-  ink: { a: "#475569", b: "#1e293b", label: "墨灰" },
-};
+const groupSys = (conv: string, text: string, time = Date.now()): Message =>
+  ({ id: uid(), convId: conv, senderId: "sys", type: "system", text, time, status: "read" });
 
-interface AppState {
+const touchMeta = (meta: DB["meta"], uidv: string, conv: string, patch: Partial<ConvMeta>): DB["meta"] => ({
+  ...meta, [uidv]: { ...(meta[uidv] || {}), [conv]: { ...(meta[uidv]?.[conv] || { lastRead: 0 }), ...patch } },
+});
+
+interface CallLog { id: string; time: number; dur: number; type: string; peer: string }
+interface Notice { id: string; text: string; time: string; target: string }
+
+interface Ctx {
+  me: User | null;
   users: User[];
   groups: Group[];
   messages: Message[];
   meta: Record<string, ConvMeta>;
   favorites: Favorite[];
   blocked: string[];
-  settings: Settings;
-  sys: SysConfig;
-  meId: string | null;
-  activeConvId: string | null;
-  typing: Record<string, boolean>;
-  toasts: Toast[];
   logs: LogEntry[];
-  call: CallState | null;
-  callLogs: { id: string; time: number; peer: string; type: string; dur: number; dir: string }[];
   backups: BackupEntry[];
-  noticeSchedule: { id: string; text: string; time: string; target: string }[];
-}
+  sys: SysConfig;
+  settings: Settings;
+  typing: Record<string, string>;
+  call: CallState | null;
+  toasts: Toast[];
+  activeConvId: string | null;
+  callLogs: CallLog[];
+  noticeSchedule: Notice[];
+  sessions: PeerInfo[];
+  remoteStream: MediaStream | null;
+  localStream: MediaStream | null;
 
-function loadJSON<T>(k: string, fallback: T): T {
-  try { const v = localStorage.getItem(k); return v ? (JSON.parse(v) as T) : fallback; } catch { return fallback; }
-}
-
-function initialState(): AppState {
-  const accounts = loadJSON<User[]>(LS.accounts, []);
-  const settings = { ...DEFAULT_SETTINGS, ...loadJSON<Partial<Settings>>(LS.settings, {}) };
-  const sys = { ...DEFAULT_SYS, ...loadJSON<Partial<SysConfig>>(LS.sys, {}) };
-  const token = loadJSON<{ id: string; t: number } | null>(LS.token, null);
-  let meId: string | null = null;
-  if (token && Date.now() - token.t < 25 * 86400e3) {
-    if (accounts.some((a) => a.id === token.id)) meId = token.id;
-    else localStorage.removeItem(LS.token);
-  }
-  return {
-    users: [...SEED_USERS.map((u) => ({ ...u })), ...accounts],
-    groups: SEED_GROUPS.map((g) => ({ ...g, memberIds: meId ? [...g.memberIds, meId] : [...g.memberIds] })),
-    messages: seedMessages(),
-    meta: {}, favorites: [], blocked: [], settings, sys, meId,
-    activeConvId: null, typing: {}, toasts: [], logs: [], call: null, callLogs: [],
-    backups: loadJSON<BackupEntry[]>(LS.backups, []),
-    noticeSchedule: [],
-  };
-}
-
-export interface Ctx extends AppState {
-  me: User | null;
   toast: (text: string, kind?: Toast["kind"]) => void;
-  register: (name: string, pw: string, pw2: string) => string | null;
-  login: (name: string, pw: string) => string | null;
+  login: (name: string, pw: string) => Promise<string | null>;
+  register: (name: string, pw: string, pw2: string) => Promise<string | null>;
   logout: () => void;
+
+  send: (conv: string, partial: Partial<Message> & { type: MsgType; text: string }) => void;
+  sendFile: (conv: string, file: File, type: MsgType, onProgress?: (pct: number) => void) => Promise<void>;
+  sendVoice: (conv: string, blob: Blob, seconds: number) => Promise<void>;
+  downloadFile: (m: Message) => Promise<void>;
+  sendTyping: (conv: string) => void;
+  recall: (id: string) => void;
+  delMsg: (id: string) => void;
+  toggleFav: (id: string) => void;
+  isFav: (id: string) => boolean;
+  forward: (ids: string[], target: string, merged: boolean) => void;
+
   openConv: (id: string | null) => void;
   setDraft: (conv: string, text: string) => void;
   togglePin: (conv: string) => void;
   toggleMute: (conv: string) => void;
-  send: (conv: string, partial: Partial<Message> & { type: Message["type"]; text: string }) => void;
-  recall: (msgId: string) => void;
-  delMsg: (msgId: string) => void;
-  forward: (msgIds: string[], target: string, merged: boolean) => void;
-  toggleFav: (msgId: string) => void;
+  unreadOf: (conv: string) => number;
+  convOf: (conv: string) => { isG: boolean; group?: Group; peer?: User; title: string; hue: number } | null;
+
+  starUser: (id: string) => void;
   blockUser: (id: string) => void;
   unblockUser: (id: string) => void;
-  starUser: (id: string) => void;
-  updateProfile: (p: Partial<User>) => string | null;
-  setPrivacy: (field: keyof User["privacy"], v: boolean) => void;
-  changePassword: (old: string, n1: string, n2: string) => string | null;
+  updateProfile: (patch: Partial<User>) => string | null;
+  setPrivacy: (k: keyof User["privacy"], v: boolean) => void;
+  changePassword: (oldPw: string, n1: string, n2: string) => Promise<string | null>;
+  updateSettings: (patch: Partial<Settings>) => void;
+
   createGroup: (name: string, memberIds: string[]) => string;
-  setGroupNotice: (gid: string, text: string) => void;
   renameGroup: (gid: string, name: string) => void;
-  kickMember: (gid: string, uid2: string) => void;
-  promoteAdmin: (gid: string, uid2: string) => void;
-  transferOwner: (gid: string, uid2: string) => void;
+  setGroupNotice: (gid: string, text: string) => void;
+  inviteMembers: (gid: string, ids: string[]) => void;
+  kickMember: (gid: string, mid: string) => void;
+  promoteAdmin: (gid: string, mid: string) => void;
+  transferOwner: (gid: string, mid: string) => void;
   toggleMuteAll: (gid: string) => void;
+  setJoinConfirm: (gid: string, v: boolean) => void;
   leaveGroup: (gid: string) => void;
   dismissGroup: (gid: string) => void;
-  inviteMembers: (gid: string, ids: string[]) => void;
-  updateSettings: (p: Partial<Settings>) => void;
-  /* admin */
-  adminToggleDisable: (uid2: string) => void;
-  adminResetPw: (uid2: string) => void;
-  adminSetRole: (uid2: string, role: User["role"]) => void;
-  adminForceOffline: (uid2: string) => void;
-  adminRemoveUser: (uid2: string) => void;
-  adminAddUser: (name: string, dept: string) => string | null;
-  broadcastNotice: (text: string, target: string) => void;
-  scheduleNotice: (text: string, time: string, target: string) => void;
-  setSys: (p: Partial<SysConfig>) => void;
-  backupNow: () => void;
-  restoreBackup: (id: string) => void;
-  pushLog: (level: LogEntry["level"], text: string) => void;
-  /* call */
-  startCall: (peerId: string, type: "audio" | "video", isGroup?: boolean, groupId?: string) => void;
+
+  startCall: (peerId: string, kind: "audio" | "video", isGroup?: boolean, groupId?: string) => void;
   acceptCall: () => void;
   declineCall: () => void;
   endCall: () => void;
-  setCall: (p: Partial<CallState>) => void;
-  unreadOf: (convId: string) => number;
-  convOf: (convId: string) => { title: string; sub?: string; hue: number; avatarUrl?: string; isGroup: boolean; group?: Group; peer?: User } | null;
+  setCall: (patch: Partial<CallState>) => void;
+
+  pushLog: (level: LogEntry["level"], text: string) => void;
+  setSys: (patch: Partial<SysConfig>) => void;
+  adminSetRole: (id: string, role: User["role"]) => void;
+  adminResetPw: (id: string) => void;
+  adminForceOffline: (id: string) => void;
+  adminToggleDisable: (id: string) => void;
+  adminRemoveUser: (id: string) => void;
+  adminAddUser: (name: string, dept: string) => Promise<string | null>;
+  broadcastNotice: (text: string, target?: string) => void;
+  scheduleNotice: (text: string, when: string, target: string) => void;
+  backupNow: () => void;
+  restoreBackup: (id: string) => void;
+  deleteBackup: (id: string) => void;
+  cleanOrphans: () => Promise<number>;
 }
 
-const C = createContext<Ctx | null>(null);
-export const useApp = () => {
-  const v = useContext(C);
-  if (!v) throw new Error("no ctx");
-  return v;
-};
-
-function beep() {
-  try {
-    const AC = (window as unknown as { AudioContext?: typeof AudioContext; webkitAudioContext?: typeof AudioContext });
-    const Ctx2 = AC.AudioContext || AC.webkitAudioContext;
-    if (!Ctx2) return;
-    const ac = new Ctx2();
-    const o = ac.createOscillator(); const g = ac.createGain();
-    o.type = "sine"; o.frequency.value = 880; g.gain.value = 0.05;
-    o.connect(g); g.connect(ac.destination); o.start();
-    g.gain.exponentialRampToValueAtTime(0.0001, ac.currentTime + 0.18);
-    o.stop(ac.currentTime + 0.2);
-  } catch { /* noop */ }
-}
+const AppCtx = createContext<Ctx>(null as unknown as Ctx);
+export const useApp = () => useContext(AppCtx);
 
 export function AppProvider({ children }: { children: React.ReactNode }) {
-  const [s, setS] = useState<AppState>(initialState);
-  const ref = useRef(s);
-  useEffect(() => { ref.current = s; });
-  const timers = useRef<number[]>([]);
-  const later = useCallback((fn: () => void, ms: number) => {
-    const t = window.setTimeout(fn, ms);
-    timers.current.push(t);
-  }, []);
+  /* ---------------- 核心状态 ---------------- */
+  const [db, setDb] = useState<DB>(() => loadDB());
+  const dbRef = useRef(db);
+  const [meId, setMeId] = useState<string | null>(() => {
+    const sess = sessionStorage.getItem(SESS_KEY);
+    if (sess) return sess;
+    try {
+      const auto = JSON.parse(localStorage.getItem(AUTO_KEY) || "null");
+      if (auto && auto.exp > Date.now()) return auto.id as string;
+    } catch { /* noop */ }
+    return null;
+  });
+  const [peers, setPeers] = useState<PeerInfo[]>([]);
+  const [activeConvId, setActiveConvId] = useState<string | null>(null);
+  const [typing, setTyping] = useState<Record<string, string>>({});
+  const [call, setCallState] = useState<CallState | null>(null);
+  const [toasts, setToasts] = useState<Toast[]>([]);
+  const [settings, setSettings] = useState<Settings>(loadSettings);
+  const [callLogs, setCallLogs] = useState<CallLog[]>([]);
+  const [noticeSchedule, setNoticeSchedule] = useState<Notice[]>([]);
+  const [backups, setBackups] = useState<BackupEntry[]>(() => {
+    try { return JSON.parse(localStorage.getItem(SNAP_KEY) || "[]").map((s: { meta: BackupEntry }) => s.meta); } catch { return []; }
+  });
+  const [remoteStream, setRemoteStream] = useState<MediaStream | null>(null);
+  const [, forceTick] = useState(0);
 
-  const mut = useCallback((fn: (prev: AppState) => Partial<AppState>) => {
-    setS((prev) => ({ ...prev, ...fn(prev) }));
-  }, []);
+  /* refs：供总线回调读取最新值 */
+  const meRef = useRef(meId); meRef.current = meId;
+  const actRef = useRef(activeConvId); actRef.current = activeConvId;
+  const setRef = useRef(settings); setRef.current = settings;
+  const callRef = useRef(call); callRef.current = call;
+  const rtcRef = useRef<RtcCall | null>(null);
+  const acceptedRef = useRef(false);
+  const typingTimers = useRef<Record<string, ReturnType<typeof setTimeout>>>({});
+  const lastTypingSent = useRef(0);
 
-  const toast = useCallback((text: string, kind: Toast["kind"] = "ok") => {
+  /* ---------------- 工具 ---------------- */
+  const toast = useCallback((text: string, kind: Toast["kind"] = "info") => {
     const id = uid();
-    mut(() => ({ toasts: [...ref.current.toasts, { id, text, kind }] }));
-    later(() => mut((p) => ({ toasts: p.toasts.filter((t) => t.id !== id) })), 3200);
-  }, [mut, later]);
+    setToasts((t) => [...t.slice(-3), { id, text, kind }]);
+    setTimeout(() => setToasts((t) => t.filter((x) => x.id !== id)), 3200);
+  }, []);
+
+  const mut = useCallback((fn: (d: DB) => DB, broadcast = true) => {
+    const next = fn(dbRef.current);
+    dbRef.current = next;
+    saveDB(next);
+    if (broadcast) bus.post({ t: "db" });
+    setDb(next);
+  }, []);
 
   const pushLog = useCallback((level: LogEntry["level"], text: string) => {
-    mut((p) => ({ logs: [{ id: uid(), time: Date.now(), level, text }, ...p.logs].slice(0, 150) }));
+    mut((d) => ({ ...d, logs: [{ id: uid(), time: Date.now(), level, text }, ...d.logs].slice(0, 500) }));
   }, [mut]);
 
-  const notifyIncoming = useCallback((title: string, body: string, convId: string) => {
-    const st = ref.current;
-    const meta = st.meta[convId];
-    if (st.settings.sound) beep();
-    if (meta?.muted) return;
-    if (st.settings.notify && st.settings.notifyPreview && "Notification" in window && Notification.permission === "granted") {
-      try { new Notification(title, { body }); } catch { /* noop */ }
+  /* ---------------- 派生数据 ---------------- */
+  const onlineByUser = useMemo(() => {
+    const m = new Map<string, Set<DeviceType>>();
+    peers.forEach((p) => {
+      if (!m.has(p.userId)) m.set(p.userId, new Set());
+      m.get(p.userId)!.add(p.device);
+    });
+    return m;
+  }, [peers]);
+
+  const users = useMemo(() => db.users.map((u) => ({
+    ...u,
+    online: u.id === meId || onlineByUser.has(u.id),
+    devices: Array.from(new Set<DeviceType>([
+      ...(u.id === meId ? [bus.device] : []),
+      ...(onlineByUser.get(u.id) ? Array.from(onlineByUser.get(u.id)!) : []),
+    ])),
+    starred: (db.stars[meId || ""] || []).includes(u.id),
+  })), [db, meId, onlineByUser]);
+
+  const me = useMemo(() => users.find((u) => u.id === meId) || null, [users, meId]);
+  const meta = useMemo(() => (meId ? db.meta[meId] || {} : {}), [db, meId]);
+  const blocked = useMemo(() => (meId ? db.blocked[meId] || [] : []), [db, meId]);
+
+  /* ---------------- 心跳：真实在线状态 ---------------- */
+  useEffect(() => {
+    const iv = setInterval(() => { setPeers(bus.liveSessions()); forceTick((x) => x + 1); }, 2000);
+    return () => clearInterval(iv);
+  }, []);
+  useEffect(() => {
+    if (me) {
+      bus.me = { userId: me.id, name: me.name };
+      bus.startHeartbeat();
     }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [meId, db.users.length]);
+
+  /* ---------------- 认证 ---------------- */
+  const enterSession = useCallback((u: User) => {
+    sessionStorage.setItem(SESS_KEY, u.id);
+    localStorage.setItem(AUTO_KEY, JSON.stringify({ id: u.id, exp: Date.now() + 25 * 86400e3 }));
+    bus.me = { userId: u.id, name: u.name };
+    bus.startHeartbeat();
+    setMeId(u.id);
   }, []);
 
-  /* ---------- 认证 ---------- */
-  const persistAccounts = (users: User[]) => {
-    localStorage.setItem(LS.accounts, JSON.stringify(users.filter((u) => !u.isSeed)));
-  };
+  const login = useCallback(async (name: string, pw: string) => {
+    const n = name.trim();
+    if (!n || !pw) return "请输入姓名和密码";
+    const u = dbRef.current.users.find((x) => x.name === n);
+    if (!u) return "该姓名未注册";
+    if (u.disabled) return "该账号已被管理员禁用";
+    const h = await hashPw(pw);
+    if (h !== u.password) return "密码错误";
+    enterSession(u);
+    pushLog("auth", `${u.name} 登录成功（${bus.device === "mobile" ? "手机网页端" : "电脑端"}）`);
+    return null;
+  }, [enterSession, pushLog]);
 
-  const doLogin = useCallback((user: User) => {
-    localStorage.setItem(LS.token, JSON.stringify({ id: user.id, t: Date.now() }));
-    const boot = user.isSeed ? null : null;
-    mut((p) => ({
-      meId: user.id,
-      groups: p.groups.map((g) => (g.memberIds.includes(user.id) || boot ? g : g)),
-      users: p.users.map((u) => (u.id === user.id ? { ...u, online: true, devices: Array.from(new Set([...u.devices, "pc" as const])) } : u)),
-    }));
-    pushLog("auth", `用户「${user.name}」登录成功，本机节点已加入 Mesh 网络`);
-  }, [mut, pushLog]);
-
-  const register = useCallback((name: string, pw: string, pw2: string): string | null => {
-    const st = ref.current;
-    if (!st.sys.registerOpen) return "系统已关闭注册，请联系管理员开通账号";
-    if (!name.trim()) return "请输入姓名";
-    if (name.trim().length > 12) return "姓名过长（最多 12 字）";
-    if (st.users.some((u) => u.name === name.trim())) return "该姓名已被注册，请更换或直接登录";
-    if (!pw) return "请输入密码";
+  const register = useCallback(async (name: string, pw: string, pw2: string) => {
+    const n = name.trim();
+    const d = dbRef.current;
+    if (d.users.length > 0 && !d.config.registerOpen) return "注册已关闭，请联系管理员开通账号";
+    if (!n) return "请输入姓名";
+    if (n.length > 12) return "姓名最长 12 个字符";
+    if (d.users.some((u) => u.name === n)) return "该姓名已被注册，请更换或直接登录";
+    if (!pw) return "请设置密码";
     if (pw !== pw2) return "两次输入的密码不一致";
-    const isFirst = !st.users.some((u) => !u.isSeed);
+    const isFirst = d.users.length === 0;
     const nu: User = {
-      id: "me_" + uid(), name: name.trim(), password: pw, department: "未设置", employeeId: "",
-      phone: "", email: "", signature: "", role: isFirst ? "super" : "user", online: true,
-      devices: ["pc"], hue: Math.floor(Math.random() * 360),
-      privacy: { department: true, employeeId: false, phone: true, email: true, signature: true },
+      id: uid(), name: n, password: await hashPw(pw), department: "未分组", employeeId: "", phone: "", email: "",
+      signature: "", role: isFirst ? "super" : "user", online: true, devices: [bus.device],
+      hue: Math.floor(Math.random() * 360), privacy: { department: true, employeeId: true, phone: true, email: true, signature: true },
       createdAt: Date.now(),
     };
-    const boot = bootstrapForNewUser(nu.id, nu.name);
-    mut((p) => ({
-      users: [...p.users, nu],
-      groups: boot.groups,
-      messages: [...p.messages, ...boot.msgs],
-    }));
-    persistAccounts([...st.users.filter((u) => !u.isSeed), nu]);
-    doLogin(nu);
-    toast(isFirst ? "注册成功！您是首位注册用户，已获得超级管理员权限" : "注册成功，欢迎加入广电通", "ok");
-    pushLog("auth", `新账号「${nu.name}」注册成功，角色：${isFirst ? "超级管理员" : "普通用户"}`);
+    mut((dd) => ({ ...dd, users: [...dd.users, nu] }));
+    enterSession(nu);
+    pushLog("auth", `新用户「${n}」注册成功${isFirst ? "，首位用户已自动授予超级管理员权限" : ""}`);
+    if (isFirst) toast("您是首位注册用户，已自动成为超级管理员", "ok");
+    else toast(d.config.welcome || "欢迎加入广电通", "ok");
     return null;
-  }, [doLogin, mut, pushLog, toast]);
+  }, [mut, enterSession, pushLog, toast]);
 
-  const login = useCallback((name: string, pw: string): string | null => {
-    const st = ref.current;
-    const u = st.users.find((x) => x.name === name.trim());
-    if (!u) return "用户不存在，请先注册";
-    if (u.disabled) return "该账号已被管理员禁用";
-    if (u.password !== pw) return "密码错误，请重试";
-    doLogin(u);
-    toast(`欢迎回来，${u.name}`, "ok");
-    return null;
-  }, [doLogin, toast]);
+  const logout = useCallback((reason?: string) => {
+    const cur = dbRef.current.users.find((u) => u.id === meRef.current);
+    if (cur) pushLog("auth", `${cur.name} 退出登录`);
+    bus.stopHeartbeat();
+    sessionStorage.removeItem(SESS_KEY);
+    if (rtcRef.current) { rtcRef.current.close(); rtcRef.current = null; }
+    setCallState(null); setRemoteStream(null);
+    setActiveConvId(null); setMeId(null);
+    if (reason) toast(reason, "warn");
+  }, [pushLog, toast]);
 
-  const logout = useCallback(() => {
-    const st = ref.current;
-    localStorage.removeItem(LS.token);
-    pushLog("auth", `用户「${st.users.find((u) => u.id === st.meId)?.name || "-"}」退出登录，节点离开网络`);
-    mut((p) => ({
-      meId: null, activeConvId: null, call: null,
-      users: p.users.map((u) => (u.id === p.meId ? { ...u, online: false, devices: [] } : u)),
-    }));
-  }, [mut, pushLog]);
+  /* ---------------- 消息 ---------------- */
+  const capMsgs = (msgs: Message[]) => (msgs.length > 1200 ? msgs.slice(msgs.length - 1000) : msgs);
 
-  /* ---------- 会话 ---------- */
-  const touchMeta = (meta: Record<string, ConvMeta>, conv: string, patch: Partial<ConvMeta> = {}) => ({
-    ...meta,
-    [conv]: { ...(meta[conv] ?? { lastRead: 0 }), ...patch },
-  });
-
-  const openConv = useCallback((id: string | null) => {
-    mut((p) => ({
-      activeConvId: id,
-      meta: id ? touchMeta(p.meta, id, { lastRead: Date.now() }) : p.meta,
-    }));
+  const send = useCallback((conv: string, partial: Partial<Message> & { type: MsgType; text: string }) => {
+    if (!meRef.current) return;
+    const msg: Message = { id: uid(), convId: conv, senderId: meRef.current, time: Date.now(), status: "sent", ...partial };
+    mut((d) => ({ ...d, messages: capMsgs([...d.messages, msg]) }), false);
+    bus.post({ t: "msg", msg, fromSid: bus.sid });
   }, [mut]);
 
-  const setDraft = useCallback((conv: string, text: string) => {
-    mut((p) => ({ meta: touchMeta(p.meta, conv, { draft: text }) }));
-  }, [mut]);
-  const togglePin = useCallback((conv: string) => {
-    mut((p) => ({ meta: touchMeta(p.meta, conv, { pinned: !(p.meta[conv]?.pinned) }) }));
-  }, [mut]);
-  const toggleMute = useCallback((conv: string) => {
-    mut((p) => ({ meta: touchMeta(p.meta, conv, { muted: !(p.meta[conv]?.muted) }) }));
-  }, [mut]);
-
-  const send = useCallback((conv: string, partial: Partial<Message> & { type: Message["type"]; text: string }) => {
-    const st = ref.current;
-    const me = st.meId!;
-    const msg: Message = {
-      id: uid(), convId: conv, senderId: me, time: Date.now(), status: "sent", text: partial.text,
-      type: partial.type, fileMeta: partial.fileMeta, duration: partial.duration, loc: partial.loc,
-      quoteId: partial.quoteId, mentions: partial.mentions,
-    };
-    mut((p) => ({
-      messages: [...p.messages, msg],
-      meta: { ...p.meta, [conv]: { ...p.meta[conv], lastRead: Date.now(), draft: "" } },
-    }));
-    pushLog("info", `消息已发送 → ${conv.startsWith("g:") ? "群组会话" : "单聊会话"}（本地直写 SQLite，Mesh 同步中）`);
-
-    /* 群聊：成员回应 */
-    if (conv.startsWith("g:")) {
-      const grp = st.groups.find((g) => gId(g.id) === conv);
-      if (grp && Math.random() < 0.55) {
-        const others = grp.memberIds.filter((m) => m !== me && !st.blocked.includes(m));
-        const who = others[Math.floor(Math.random() * others.length)];
-        if (who) later(() => {
-          const cur = ref.current;
-          const usr = cur.users.find((u) => u.id === who);
-          if (!usr?.online) return;
-          const reply: Message = {
-            id: uid(), convId: conv, senderId: who, type: "text", time: Date.now(), status: "read",
-            text: GROUP_POOL_REACT[Math.floor(Math.random() * GROUP_POOL_REACT.length)],
-          };
-          mut((p) => ({ messages: [...p.messages, reply] }));
-          if (cur.activeConvId !== conv) notifyIncoming(`【${grp.name}】${usr.name}`, reply.text, conv);
-        }, 1400 + Math.random() * 2200);
-      }
-      return;
-    }
-
-    /* 单聊：机器人已读 + 回复 */
-    const peerId = conv.replace("dm:", "").split(":").find((x) => x !== me);
-    const peer = st.users.find((u) => u.id === peerId);
-    if (!peer || !peer.online || peer.isSeed === undefined) return;
-    later(() => mut((p) => ({ typing: { ...p.typing, [conv]: true } })), 900);
-    later(() => {
-      const cur = ref.current;
-      if (!cur.users.find((u) => u.id === peerId)?.online) {
-        mut((p) => ({ typing: { ...p.typing, [conv]: false } }));
-        return;
-      }
-      const reply: Message = {
-        id: uid(), convId: conv, senderId: peer!.id, type: "text",
-        text: REPLY_POOL[Math.floor(Math.random() * REPLY_POOL.length)],
-        time: Date.now(), status: "read",
+  const sendFile = useCallback(async (conv: string, file: File, type: MsgType, onProgress?: (pct: number) => void) => {
+    if (file.size > 1024 ** 3) { toast(`「${file.name}」超过 1GB 上限，已拒绝发送`, "err"); return; }
+    const key = uid();
+    await new Promise<void>((res, rej) => {
+      const r = new FileReader();
+      r.onprogress = (ev) => { if (ev.lengthComputable) onProgress?.(Math.round((ev.loaded / ev.total) * 92)); };
+      r.onload = async () => {
+        try { await putBlob(key, new Blob([r.result as ArrayBuffer], { type: file.type || "application/octet-stream" })); onProgress?.(100); res(); }
+        catch (e) { rej(e); }
       };
-      mut((p) => ({
-        typing: { ...p.typing, [conv]: false },
-        messages: [
-          ...p.messages.map((m) => (m.convId === conv && m.senderId === cur.meId ? { ...m, status: "read" as const } : m)),
-          reply,
-        ],
-      }));
-      if (cur.activeConvId !== conv) notifyIncoming(peer.name, reply.text, conv);
-    }, 2300 + Math.random() * 1800);
-  }, [mut, later, pushLog, notifyIncoming]);
+      r.onerror = () => rej(r.error);
+      r.readAsArrayBuffer(file);
+    });
+    send(conv, { type, text: "", fileMeta: { name: file.name, size: file.size, mime: file.type || "application/octet-stream", idb: key } });
+    pushLog("info", `文件「${file.name}」（${fmtSize(file.size)}）已通过局域网直传发送至 ${conv.startsWith("g:") ? "群聊" : "单聊"}`);
+  }, [send, toast, pushLog]);
 
-  const recall = useCallback((msgId: string) => {
-    mut((p) => ({ messages: p.messages.map((m) => (m.id === msgId ? { ...m, recalled: true, text: "" } : m)) }));
-    toast("消息已撤回", "info");
-  }, [mut, toast]);
+  const sendVoice = useCallback(async (conv: string, blob: Blob, seconds: number) => {
+    const key = uid();
+    await putBlob(key, blob);
+    send(conv, {
+      type: "voice", text: "", duration: seconds,
+      fileMeta: { name: `语音消息_${seconds}s.webm`, size: blob.size, mime: "audio/webm", idb: key },
+    });
+  }, [send]);
 
-  const delMsg = useCallback((msgId: string) => {
-    const me = ref.current.meId!;
-    mut((p) => ({ messages: p.messages.map((m) => (m.id === msgId ? { ...m, deletedFor: [...(m.deletedFor || []), me] } : m)) }));
-    toast("已删除（仅自己可见）", "info");
-  }, [mut, toast]);
+  const downloadFile = useCallback(async (m: Message) => {
+    const fm = m.fileMeta; if (!fm) return;
+    const blob = fm.idb ? await getBlob(fm.idb) : null;
+    if (!blob) { toast("文件数据不存在（可能已被清理或仅存于原设备）", "err"); return; }
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url; a.download = fm.name;
+    document.body.appendChild(a); a.click();
+    setTimeout(() => { URL.revokeObjectURL(url); a.remove(); }, 1000);
+    toast(`「${fm.name}」已开始下载`, "ok");
+  }, [toast]);
 
-  const forward = useCallback((msgIds: string[], target: string, merged: boolean) => {
-    const st = ref.current;
-    const me = st.meId!;
-    const srcs = st.messages.filter((m) => msgIds.includes(m.id));
-    if (merged) {
-      const items = srcs.map((m) => ({
-        senderName: st.users.find((u) => u.id === m.senderId)?.name || "未知",
-        text: m.text || (m.fileMeta?.name ?? "") || `[${m.type}]`, type: m.type, time: m.time,
-      }));
-      const nm: Message = {
-        id: uid(), convId: target, senderId: me, type: "merged", time: Date.now(), status: "sent",
-        text: `${items[0]?.senderName || ""} 的聊天记录`, items,
-      };
-      mut((p) => ({ messages: [...p.messages, nm] }));
-    } else {
-      const clones: Message[] = srcs.map((m) => ({
-        ...m, id: uid(), convId: target, senderId: me, time: Date.now(), status: "sent",
-        quoteId: undefined, deletedFor: undefined,
-      }));
-      mut((p) => ({ messages: [...p.messages, ...clones] }));
-    }
-    toast(merged ? "已合并转发" : `已转发 ${srcs.length} 条消息`, "ok");
-  }, [mut, toast]);
+  const sendTyping = useCallback((conv: string) => {
+    if (!meRef.current) return;
+    const now = Date.now();
+    if (now - lastTypingSent.current < 1200) return;
+    lastTypingSent.current = now;
+    bus.post({ t: "typing", convId: conv, userId: meRef.current });
+  }, []);
 
-  const toggleFav = useCallback((msgId: string) => {
-    const st = ref.current;
-    const me = st.meId!;
-    const exists = st.favorites.some((f) => f.msgId === msgId && f.by === me);
-    mut((p) => ({
-      favorites: exists ? p.favorites.filter((f) => !(f.msgId === msgId && f.by === me)) : [...p.favorites, { id: uid(), msgId, by: me, time: Date.now() }],
+  const recall = useCallback((id: string) => {
+    const d = dbRef.current;
+    const m = d.messages.find((x) => x.id === id); if (!m || !meRef.current) return;
+    const mine = m.senderId === meRef.current;
+    const isSuper = d.users.find((u) => u.id === meRef.current)?.role === "super";
+    if (!mine && !isSuper) { toast("只能撤回自己的消息", "warn"); return; }
+    if (mine && !isSuper && Date.now() - m.time > 2 * 60e3) { toast("已超过 2 分钟，无法撤回", "warn"); return; }
+    mut((dd) => ({ ...dd, messages: dd.messages.map((x) => (x.id === id ? { ...x, recalled: true, text: "" } : x)) }));
+    pushLog("info", `消息 ${id.slice(0, 6)} 被撤回`);
+  }, [mut, toast, pushLog]);
+
+  const delMsg = useCallback((id: string) => {
+    if (!meRef.current) return;
+    mut((d) => ({ ...d, messages: d.messages.map((m) => (m.id === id ? { ...m, deletedFor: [...(m.deletedFor || []), meRef.current!] } : m)) }));
+  }, [mut]);
+
+  const toggleFav = useCallback((id: string) => {
+    if (!meRef.current) return;
+    const exists = dbRef.current.favs.some((f) => f.msgId === id && f.by === meRef.current);
+    mut((d) => ({
+      ...d,
+      favs: exists
+        ? d.favs.filter((f) => !(f.msgId === id && f.by === meRef.current))
+        : [...d.favs, { id: uid(), msgId: id, by: meRef.current!, time: Date.now() }],
     }));
     toast(exists ? "已取消收藏" : "已加入收藏夹", "ok");
   }, [mut, toast]);
 
+  const isFav = useCallback((id: string) => dbRef.current.favs.some((f) => f.msgId === id && f.by === meRef.current), [db.favs, meId]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  const forward = useCallback((ids: string[], target: string, merged: boolean) => {
+    if (!meRef.current) return;
+    const d = dbRef.current;
+    const msgs = ids.map((id) => d.messages.find((m) => m.id === id)).filter((m): m is Message => !!m);
+    if (!msgs.length) return;
+    const nameOf = (sid: string) => (sid === "sys" ? "系统" : d.users.find((u) => u.id === sid)?.name || "未知");
+    if (merged) {
+      send(target, {
+        type: "merged", text: "群聊的聊天记录",
+        items: msgs.map((m) => ({ senderName: nameOf(m.senderId), text: m.recalled ? "（已撤回）" : m.text || m.fileMeta?.name || `[${m.type}]`, type: m.type, time: m.time })),
+      });
+    } else {
+      msgs.forEach((m) => send(target, { type: m.type, text: m.text, fileMeta: m.fileMeta, duration: m.duration, loc: m.loc, items: m.items }));
+    }
+    toast(merged ? "已合并转发" : `已逐条转发 ${msgs.length} 条消息`, "ok");
+  }, [send, toast]);
+
+  /* ---------------- 会话 ---------------- */
+  const openConv = useCallback((id: string | null) => {
+    setActiveConvId(id);
+    if (id && meRef.current) {
+      const now = Date.now();
+      mut((d) => ({ ...d, meta: touchMeta(d.meta, meRef.current!, id, { lastRead: now }) }));
+      bus.post({ t: "read", convId: id, readerId: meRef.current, upTo: now });
+    }
+  }, [mut]);
+
+  const setDraft = useCallback((conv: string, text: string) => {
+    if (!meRef.current) return;
+    mut((d) => ({ ...d, meta: touchMeta(d.meta, meRef.current!, conv, { draft: text }) }));
+  }, [mut]);
+  const togglePin = useCallback((conv: string) => {
+    if (!meRef.current) return;
+    mut((d) => ({ ...d, meta: touchMeta(d.meta, meRef.current!, conv, { pinned: !d.meta[meRef.current!]?.[conv]?.pinned }) }));
+  }, [mut]);
+  const toggleMute = useCallback((conv: string) => {
+    if (!meRef.current) return;
+    mut((d) => ({ ...d, meta: touchMeta(d.meta, meRef.current!, conv, { muted: !d.meta[meRef.current!]?.[conv]?.muted }) }));
+  }, [mut]);
+
+  const unreadOf = useCallback((conv: string) => {
+    if (!meRef.current) return 0;
+    const lastRead = dbRef.current.meta[meRef.current]?.[conv]?.lastRead || 0;
+    return dbRef.current.messages.filter((m) => m.convId === conv && m.senderId !== meRef.current && m.time > lastRead && !(m.deletedFor || []).includes(meRef.current!)).length;
+  }, [db.messages, db.meta, meId]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  const convOf = useCallback((conv: string) => {
+    if (conv.startsWith("g:")) {
+      const g = dbRef.current.groups.find((x) => gId(x.id) === conv);
+      if (!g) return null;
+      return { isG: true, group: g, peer: undefined, title: g.name, hue: g.hue };
+    }
+    const other = conv.replace("dm:", "").split(":").find((x) => x !== meRef.current);
+    const u = dbRef.current.users.find((x) => x.id === other);
+    if (!u) return null;
+    return { isG: false, peer: u, group: undefined, title: u.name, hue: u.hue };
+  }, [db.groups, db.users, meId]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  /* ---------------- 通讯录 ---------------- */
+  const starUser = useCallback((id: string) => {
+    if (!meRef.current) return;
+    mut((d) => {
+      const cur = d.stars[meRef.current!] || [];
+      return { ...d, stars: { ...d.stars, [meRef.current!]: cur.includes(id) ? cur.filter((x) => x !== id) : [...cur, id] } };
+    });
+  }, [mut]);
   const blockUser = useCallback((id: string) => {
-    mut((p) => ({ blocked: [...p.blocked, id] }));
-    toast("已加入黑名单，将不再接收对方消息", "warn");
+    if (!meRef.current) return;
+    mut((d) => ({ ...d, blocked: { ...d.blocked, [meRef.current!]: [...(d.blocked[meRef.current!] || []), id] } }));
+    toast("已加入黑名单，将不再接收对方消息", "ok");
   }, [mut, toast]);
   const unblockUser = useCallback((id: string) => {
-    mut((p) => ({ blocked: p.blocked.filter((x) => x !== id) }));
-    toast("已移出黑名单", "ok");
+    if (!meRef.current) return;
+    mut((d) => ({ ...d, blocked: { ...d.blocked, [meRef.current!]: (d.blocked[meRef.current!] || []).filter((x) => x !== id) } }));
+    toast("已解除拉黑", "ok");
   }, [mut, toast]);
-  const starUser = useCallback((id: string) => {
-    mut((p) => ({ users: p.users.map((u) => (u.id === id ? { ...u, starred: !u.starred } : u)) }));
-  }, [mut]);
 
-  const updateProfile = useCallback((pp: Partial<User>): string | null => {
-    const st = ref.current;
-    const me = st.meId!;
-    if (pp.name !== undefined && pp.name.trim() && pp.name.trim() !== st.users.find((u) => u.id === me)?.name) {
-      if (st.users.some((u) => u.name === pp.name!.trim() && u.id !== me)) return "该姓名与其他用户重名，请更换";
+  /* ---------------- 个人设置 ---------------- */
+  const updateProfile = useCallback((patch: Partial<User>): string | null => {
+    if (!meRef.current) return "未登录";
+    if (patch.name !== undefined) {
+      const n = patch.name.trim();
+      if (!n) return "姓名不能为空";
+      if (dbRef.current.users.some((u) => u.name === n && u.id !== meRef.current)) return "该姓名已被其他用户使用";
+      patch = { ...patch, name: n };
     }
-    mut((p) => ({
-      users: p.users.map((u) => (u.id === me ? { ...u, ...pp, name: pp.name !== undefined ? pp.name.trim() || u.name : u.name } : u)),
-    }));
-    persistAccounts(ref.current.users);
+    mut((d) => ({ ...d, users: d.users.map((u) => (u.id === meRef.current ? { ...u, ...patch } : u)) }));
     return null;
   }, [mut]);
 
-  const setPrivacy = useCallback((field: keyof User["privacy"], v: boolean) => {
-    const me = ref.current.meId!;
-    mut((p) => ({
-      users: p.users.map((u) => (u.id === me ? { ...u, privacy: { ...u.privacy, [field]: v } } : u)),
-    }));
+  const setPrivacy = useCallback((k: keyof User["privacy"], v: boolean) => {
+    mut((d) => ({ ...d, users: d.users.map((u) => (u.id === meRef.current ? { ...u, privacy: { ...u.privacy, [k]: v } } : u)) }));
   }, [mut]);
 
-  const changePassword = useCallback((old: string, n1: string, n2: string): string | null => {
-    const st = ref.current;
-    const me = st.users.find((u) => u.id === st.meId);
-    if (!me) return "未登录";
-    if (me.password !== old) return "旧密码验证失败";
+  const changePassword = useCallback(async (oldPw: string, n1: string, n2: string): Promise<string | null> => {
+    const u = dbRef.current.users.find((x) => x.id === meRef.current); if (!u) return "未登录";
+    if ((await hashPw(oldPw)) !== u.password) return "旧密码不正确";
     if (!n1) return "新密码不能为空";
     if (n1 !== n2) return "两次输入的新密码不一致";
-    mut((p) => ({ users: p.users.map((u) => (u.id === me.id ? { ...u, password: n1 } : u)) }));
-    persistAccounts(ref.current.users);
+    mut((d) => ({ ...d, users: d.users.map((x) => (x.id === u.id ? { ...x, password: "" } : x)) }));
+    const h = await hashPw(n1);
+    mut((d) => ({ ...d, users: d.users.map((x) => (x.id === u.id ? { ...x, password: h } : x)) }));
+    pushLog("auth", `${u.name} 修改了登录密码`);
     return null;
-  }, [mut]);
+  }, [mut, pushLog]);
 
-  /* ---------- 群操作 ---------- */
+  const updateSettings = useCallback((patch: Partial<Settings>) => {
+    setSettings((s) => {
+      const next = { ...s, ...patch };
+      localStorage.setItem(SETTINGS_KEY, JSON.stringify(next));
+      return next;
+    });
+    if (patch.notify === true && "Notification" in window && Notification.permission === "default") {
+      Notification.requestPermission();
+    }
+  }, []);
+
+  /* ---------------- 群聊 ---------------- */
   const createGroup = useCallback((name: string, memberIds: string[]): string => {
-    const st = ref.current;
-    const me = st.meId!;
-    const gid2 = "grp_" + uid();
+    if (!meRef.current) return "";
     const g: Group = {
-      id: gid2, name: name.trim() || "未命名群聊", ownerId: me, adminIds: [],
-      memberIds: [me, ...memberIds.filter((x) => x !== me)], hue: Math.floor(Math.random() * 360),
-      createdAt: Date.now(), maxMembers: st.sys.maxGroupMembers, joinNeedConfirm: true, muteAll: false, mutedIds: [],
+      id: uid(), name: name.trim() || "未命名群聊", ownerId: meRef.current, adminIds: [],
+      memberIds: Array.from(new Set([meRef.current, ...memberIds])), hue: Math.floor(Math.random() * 360),
+      createdAt: Date.now(), maxMembers: dbRef.current.config.maxGroupMembers,
+      joinNeedConfirm: true, muteAll: false, mutedIds: [],
     };
-    const sysMsg: Message = {
-      id: uid(), convId: gId(gid2), senderId: me, type: "system", time: Date.now(), status: "read",
-      text: `「${st.users.find((u) => u.id === me)?.name}」创建了群聊，邀请 ${memberIds.length} 位成员加入`,
-    };
-    mut((p) => ({ groups: [...p.groups, g], messages: [...p.messages, sysMsg] }));
-    toast(`群聊「${g.name}」创建成功`, "ok");
-    return gId(gid2);
-  }, [mut, toast]);
-
-  const groupSys = (conv: string, text: string): Message => ({
-    id: uid(), convId: conv, senderId: "sys", type: "system", time: Date.now(), status: "read", text,
-  });
-
-  const setGroupNotice = useCallback((gid: string, text: string) => {
-    mut((p) => ({ groups: p.groups.map((g) => (g.id === gid ? { ...g, notice: text, noticeTime: Date.now() } : g)) }));
-    const g = ref.current.groups.find((x) => x.id === gid);
-    mut((p) => ({ messages: [...p.messages, groupSys(gId(gid), `${g?.name || "群"} 发布了新公告：${text}`)] }));
-    toast("群公告已发布", "ok");
-  }, [mut, toast]);
+    const cname = gId(g.id);
+    mut((d) => ({
+      ...d, groups: [...d.groups, g],
+      messages: capMsgs([...d.messages, groupSys(cname, `「${dbRef.current.users.find((u) => u.id === meRef.current)?.name || "我"}」创建了群聊`), groupSys(cname, `${g.memberIds.length} 位成员已加入群聊`, Date.now() + 1)]),
+    }));
+    pushLog("info", `群聊「${g.name}」已创建（${g.memberIds.length} 人）`);
+    return cname;
+  }, [mut, pushLog]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const renameGroup = useCallback((gid: string, name: string) => {
-    mut((p) => ({ groups: p.groups.map((g) => (g.id === gid ? { ...g, name } : g)) }));
-    mut((p) => ({ messages: [...p.messages, groupSys(gId(gid), `群名称已修改为「${name}」`)] }));
-    toast("群名已修改", "ok");
-  }, [mut, toast]);
-
-  const kickMember = useCallback((gid: string, uid2: string) => {
-    const st = ref.current;
-    const nm = st.users.find((u) => u.id === uid2)?.name || "";
-    mut((p) => ({ groups: p.groups.map((g) => (g.id === gid ? { ...g, memberIds: g.memberIds.filter((x) => x !== uid2), mutedIds: g.mutedIds.filter((x) => x !== uid2) } : g)) }));
-    mut((p) => ({ messages: [...p.messages, groupSys(gId(gid), `成员「${nm}」已被移出群聊`)] }));
-    toast(`已将 ${nm} 移出群聊`, "warn");
-  }, [mut, toast]);
-
-  const promoteAdmin = useCallback((gid: string, uid2: string) => {
-    const nm = ref.current.users.find((u) => u.id === uid2)?.name || "";
-    mut((p) => ({ groups: p.groups.map((g) => (g.id === gid ? { ...g, adminIds: [...new Set([...g.adminIds, uid2])] } : g)) }));
-    mut((p) => ({ messages: [...p.messages, groupSys(gId(gid), `「${nm}」被设置为群管理员`)] }));
-    toast(`已设置 ${nm} 为管理员`, "ok");
-  }, [mut, toast]);
-
-  const transferOwner = useCallback((gid: string, uid2: string) => {
-    const nm = ref.current.users.find((u) => u.id === uid2)?.name || "";
-    mut((p) => ({ groups: p.groups.map((g) => (g.id === gid ? { ...g, ownerId: uid2, adminIds: [...g.adminIds.filter((x) => x !== uid2), g.ownerId] } : g)) }));
-    mut((p) => ({ messages: [...p.messages, groupSys(gId(gid), `「${nm}」成为新群主`)] }));
-    toast(`群主已转让给 ${nm}`, "ok");
-  }, [mut, toast]);
-
-  const toggleMuteAll = useCallback((gid: string) => {
-    mut((p) => ({ groups: p.groups.map((g) => (g.id === gid ? { ...g, muteAll: !g.muteAll } : g)) }));
-    const g = ref.current.groups.find((x) => x.id === gid);
-    mut((p) => ({ messages: [...p.messages, groupSys(gId(gid), g?.muteAll ? "已开启全员禁言" : "已关闭全员禁言")] }));
+    mut((d) => ({ ...d, groups: d.groups.map((g) => (g.id === gid ? { ...g, name } : g)) }));
+    mut((d) => ({ ...d, messages: capMsgs([...d.messages, groupSys(gId(gid), `群名已修改为「${name}」`)]) }));
   }, [mut]);
 
-  const leaveGroup = useCallback((gid: string) => {
-    const st = ref.current;
-    const me = st.meId!;
-    const g = st.groups.find((x) => x.id === gid);
-    if (!g) return;
-    if (g.ownerId === me) { toast("群主请先转让群主身份后再退出", "err"); return; }
-    const nm = st.users.find((u) => u.id === me)?.name || "";
-    mut((p) => ({ groups: p.groups.map((x) => (x.id === gid ? { ...x, memberIds: x.memberIds.filter((m) => m !== me) } : x)), activeConvId: p.activeConvId === gId(gid) ? null : p.activeConvId }));
-    mut((p) => ({ messages: [...p.messages, groupSys(gId(gid), `「${nm}」退出了群聊`)] }));
-    toast("已退出群聊", "info");
-  }, [mut, toast]);
+  const setGroupNotice = useCallback((gid: string, text: string) => {
+    if (!meRef.current) return;
+    mut((d) => ({ ...d, groups: d.groups.map((g) => (g.id === gid ? { ...g, notice: text, noticeTime: Date.now() } : g)) }));
+    if (text) {
+      const msg: Message = { id: uid(), convId: gId(gid), senderId: meRef.current, type: "notice", text, time: Date.now(), status: "sent" };
+      mut((d) => ({ ...d, messages: capMsgs([...d.messages, msg]) }), false);
+      bus.post({ t: "msg", msg, fromSid: bus.sid });
+    }
+  }, [mut]);
 
   const inviteMembers = useCallback((gid: string, ids: string[]) => {
     if (!ids.length) return;
-    const names = ids.map((i) => ref.current.users.find((u) => u.id === i)?.name || "").filter(Boolean).join("、");
-    mut((p) => ({ groups: p.groups.map((g) => (g.id === gid ? { ...g, memberIds: [...g.memberIds, ...ids.filter((i) => !g.memberIds.includes(i))] } : g)) }));
-    mut((p) => ({ messages: [...p.messages, groupSys(gId(gid), `「${names}」经邀请确认已加入群聊`)] }));
+    const names = ids.map((i) => dbRef.current.users.find((u) => u.id === i)?.name || "").filter(Boolean).join("、");
+    mut((d) => ({
+      ...d,
+      groups: d.groups.map((g) => (g.id === gid ? { ...g, memberIds: [...g.memberIds, ...ids.filter((i) => !g.memberIds.includes(i))] } : g)),
+      messages: capMsgs([...d.messages, groupSys(gId(gid), `「${names}」经邀请确认已加入群聊`)]),
+    }));
   }, [mut]);
 
+  const kickMember = useCallback((gid: string, mid: string) => {
+    const u = dbRef.current.users.find((x) => x.id === mid);
+    mut((d) => ({
+      ...d,
+      groups: d.groups.map((g) => (g.id === gid ? { ...g, memberIds: g.memberIds.filter((x) => x !== mid), adminIds: g.adminIds.filter((x) => x !== mid) } : g)),
+      messages: capMsgs([...d.messages, groupSys(gId(gid), `「${u?.name || "成员"}」已被移出群聊`)]),
+    }));
+  }, [mut]);
+
+  const promoteAdmin = useCallback((gid: string, mid: string) => {
+    const g = dbRef.current.groups.find((x) => x.id === gid); if (!g) return;
+    const now = g.adminIds.includes(mid);
+    mut((d) => ({
+      ...d,
+      groups: d.groups.map((x) => (x.id === gid ? { ...x, adminIds: now ? x.adminIds.filter((i) => i !== mid) : [...x.adminIds, mid] } : x)),
+      messages: capMsgs([...d.messages, groupSys(gId(gid), `「${dbRef.current.users.find((u) => u.id === mid)?.name}」${now ? "被取消管理员" : "被设为管理员"}`)]),
+    }));
+  }, [mut]);
+
+  const transferOwner = useCallback((gid: string, mid: string) => {
+    const g = dbRef.current.groups.find((x) => x.id === gid); if (!g) return;
+    mut((d) => ({
+      ...d,
+      groups: d.groups.map((x) => (x.id === gid ? { ...x, ownerId: mid, adminIds: [...x.adminIds.filter((i) => i !== mid), g.ownerId] } : x)),
+      messages: capMsgs([...d.messages, groupSys(gId(gid), `「${dbRef.current.users.find((u) => u.id === mid)?.name}」已成为新群主`)]),
+    }));
+  }, [mut]);
+
+  const toggleMuteAll = useCallback((gid: string) => {
+    const g = dbRef.current.groups.find((x) => x.id === gid); if (!g) return;
+    mut((d) => ({
+      ...d,
+      groups: d.groups.map((x) => (x.id === gid ? { ...x, muteAll: !x.muteAll } : x)),
+      messages: capMsgs([...d.messages, groupSys(gId(gid), g.muteAll ? "已解除全员禁言" : "群主开启了全员禁言")]),
+    }));
+  }, [mut]);
+
+  const setJoinConfirm = useCallback((gid: string, v: boolean) => {
+    mut((d) => ({ ...d, groups: d.groups.map((g) => (g.id === gid ? { ...g, joinNeedConfirm: v } : g)) }));
+  }, [mut]);
+
+  const leaveGroup = useCallback((gid: string) => {
+    const meU = dbRef.current.users.find((u) => u.id === meRef.current); if (!meU) return;
+    mut((d) => ({
+      ...d,
+      groups: d.groups.map((g) => (g.id === gid ? { ...g, memberIds: g.memberIds.filter((x) => x !== meRef.current), adminIds: g.adminIds.filter((x) => x !== meRef.current) } : g)),
+      messages: capMsgs([...d.messages, groupSys(gId(gid), `「${meU.name}」退出了群聊`)]),
+    }));
+    toast("已退出群聊", "ok");
+  }, [mut, toast]);
+
   const dismissGroup = useCallback((gid: string) => {
-    const g = ref.current.groups.find((x) => x.id === gid);
-    mut((p) => ({ groups: p.groups.filter((x) => x.id !== gid), activeConvId: p.activeConvId === gId(gid) ? null : p.activeConvId }));
+    const g = dbRef.current.groups.find((x) => x.id === gid);
+    mut((d) => ({
+      ...d,
+      groups: d.groups.filter((x) => x.id !== gid),
+      messages: d.messages.filter((m) => m.convId !== gId(gid)),
+    }));
     pushLog("warn", `群聊「${g?.name || gid}」已被解散`);
     toast("群聊已解散", "warn");
   }, [mut, pushLog, toast]);
 
-  /* ---------- 设置 / 管理 ---------- */
-  const updateSettings = useCallback((p2: Partial<Settings>) => {
-    mut((p) => ({ settings: { ...p.settings, ...p2 } }));
-    localStorage.setItem(LS.settings, JSON.stringify({ ...ref.current.settings, ...p2 }));
-  }, [mut]);
-
-  const setSys = useCallback((p2: Partial<SysConfig>) => {
-    mut((p) => ({ sys: { ...p.sys, ...p2 } }));
-    localStorage.setItem(LS.sys, JSON.stringify({ ...ref.current.sys, ...p2 }));
-    if (p2.themeColor) {
-      const c = THEME_COLORS[p2.themeColor];
-      if (c) {
-        document.documentElement.style.setProperty("--brand-a", c.a);
-        document.documentElement.style.setProperty("--brand-b", c.b);
-      }
+  /* ---------------- 通话（真实 WebRTC） ---------------- */
+  const finishCall = useCallback((reason: string, note = true) => {
+    const c = callRef.current;
+    if (c?.start) {
+      const peerName = dbRef.current.users.find((u) => u.id === c.peerId)?.name || "未知";
+      setCallLogs((l) => [{ id: uid(), time: Date.now(), dur: Math.floor((Date.now() - c.start!) / 1000), type: c.type, peer: peerName }, ...l].slice(0, 20));
     }
-  }, [mut]);
+    if (rtcRef.current) { rtcRef.current.close(); rtcRef.current = null; }
+    acceptedRef.current = false;
+    setCallState(null);
+    setRemoteStream(null);
+    if (note && reason) toast(reason, "info");
+  }, [toast]);
 
-  const adminToggleDisable = useCallback((uid2: string) => {
-    const nm = ref.current.users.find((u) => u.id === uid2)?.name;
-    mut((p) => ({ users: p.users.map((u) => (u.id === uid2 ? { ...u, disabled: !u.disabled, online: u.disabled ? u.online : false } : u)) }));
-    pushLog("warn", `管理员${ref.current.users.find((u) => u.id === ref.current.meId)?.name} ${ref.current.users.find((u) => u.id === uid2)?.disabled ? "启用" : "禁用"}了账号「${nm}」`);
-    toast(`账号「${nm}」状态已更新`, "warn");
-  }, [mut, pushLog, toast]);
+  const newRtc = useCallback(() => {
+    const rtc = new RtcCall({
+      signal: (e) => bus.post(e),
+      onRemoteStream: (s) => setRemoteStream(s),
+      onState: () => undefined,
+      onEnd: (reason) => { if (callRef.current?.status === "active") finishCall(reason); },
+    });
+    rtcRef.current = rtc;
+    return rtc;
+  }, [finishCall]);
 
-  const adminResetPw = useCallback((uid2: string) => {
-    mut((p) => ({ users: p.users.map((u) => (u.id === uid2 ? { ...u, password: "123456" } : u)) }));
-    persistAccounts(ref.current.users);
-    toast("密码已重置为 123456", "ok");
-  }, [mut, toast]);
-
-  const adminSetRole = useCallback((uid2: string, role: User["role"]) => {
-    const nm = ref.current.users.find((u) => u.id === uid2)?.name;
-    mut((p) => ({ users: p.users.map((u) => (u.id === uid2 ? { ...u, role } : u)) }));
-    persistAccounts(ref.current.users);
-    pushLog("auth", `账号「${nm}」角色变更为 ${role === "super" ? "超级管理员" : role === "admin" ? "管理员" : "普通用户"}`);
-    toast("角色已更新", "ok");
-  }, [mut, pushLog, toast]);
-
-  const adminForceOffline = useCallback((uid2: string) => {
-    const nm = ref.current.users.find((u) => u.id === uid2)?.name;
-    mut((p) => ({ users: p.users.map((u) => (u.id === uid2 ? { ...u, online: false, devices: [] } : u)) }));
-    pushLog("warn", `账号「${nm}」被强制下线`);
-    toast(`已强制「${nm}」下线`, "warn");
-  }, [mut, pushLog, toast]);
-
-  const adminRemoveUser = useCallback((uid2: string) => {
-    const nm = ref.current.users.find((u) => u.id === uid2)?.name;
-    mut((p) => ({ users: p.users.filter((u) => u.id !== uid2), blocked: p.blocked.filter((b) => b !== uid2) }));
-    persistAccounts(ref.current.users);
-    pushLog("warn", `账号「${nm}」已被删除`);
-    toast(`账号「${nm}」已删除`, "warn");
-  }, [mut, pushLog, toast]);
-
-  const adminAddUser = useCallback((name: string, dept: string): string | null => {
-    const st = ref.current;
-    if (!name.trim()) return "姓名不能为空";
-    if (st.users.some((u) => u.name === name.trim())) return "姓名已存在";
-    const nu: User = {
-      id: "adm_" + uid(), name: name.trim(), password: "123456", department: dept || "未设置",
-      employeeId: "LN" + Math.floor(10000 + Math.random() * 89999), phone: "", email: "", signature: "",
-      role: "user", online: false, devices: [], hue: Math.floor(Math.random() * 360),
-      privacy: { department: true, employeeId: false, phone: true, email: true, signature: true }, createdAt: Date.now(),
-    };
-    mut((p) => ({ users: [...p.users, nu] }));
-    persistAccounts(ref.current.users);
-    toast(`账号「${nu.name}」已创建，初始密码 123456`, "ok");
-    return null;
-  }, [mut, toast]);
-
-  const broadcastNotice = useCallback((text: string, target: string) => {
-    const st = ref.current;
-    const me = st.meId!;
-    const conv = target === "all" ? gId("grp_all") : dmId(me, target);
-    const nm: Message = { id: uid(), convId: conv, senderId: me, type: "notice", text, time: Date.now(), status: "sent" };
-    mut((p) => ({ messages: [...p.messages, nm] }));
-    pushLog("info", `系统通知已${target === "all" ? "全员群发" : "定向发送"}：${text.slice(0, 24)}…`);
-    toast("通知已发送", "ok");
-  }, [mut, pushLog, toast]);
-
-  const scheduleNotice = useCallback((text: string, time: string, target: string) => {
-    mut((p) => ({ noticeSchedule: [...p.noticeSchedule, { id: uid(), text, time, target }] }));
-    toast(`已安排定时通知（${time}）`, "ok");
-  }, [mut, toast]);
-
-  const backupNow = useCallback(() => {
-    const b: BackupEntry = { id: uid(), time: Date.now(), size: (2.4 + Math.random() * 5).toFixed(1) + " MB", auto: false };
-    mut((p) => ({ backups: [b, ...p.backups] }));
-    localStorage.setItem(LS.backups, JSON.stringify([b, ...ref.current.backups]));
-    pushLog("info", "数据库手动备份完成（SQLite 全量快照）");
-    toast("备份完成", "ok");
-  }, [mut, pushLog, toast]);
-
-  const restoreBackup = useCallback((id: string) => {
-    pushLog("warn", `已从备份 ${id.slice(0, 8)} 恢复数据库`);
-    toast("数据恢复完成", "ok");
-  }, [pushLog, toast]);
-
-  /* ---------- 通话 ---------- */
-  const startCall = useCallback((peerId: string, type: "audio" | "video", isGroup = false, groupId?: string) => {
-    const st = ref.current;
-    if (st.call) { toast("您正在通话中", "warn"); return; }
-    mut(() => ({ call: { id: uid(), type, dir: "out", peerId, isGroup, groupId, status: "ringing", muted: false, camOff: false, sharing: false, quality: "auto" } }));
-    pushLog("info", `发起${isGroup ? "群组" : ""}${type === "audio" ? "语音" : "视频"}通话请求（WebRTC P2P 直连）`);
-    later(() => {
-      const cur = ref.current;
-      if (!cur.call || cur.call.status !== "ringing") return;
-      mut((p) => ({ call: p.call ? { ...p.call, status: "active", start: Date.now() } : p.call }));
-      toast("对方已接听", "ok");
-    }, 2600 + Math.random() * 1600);
-  }, [mut, later, pushLog, toast]);
+  const startCall = useCallback((peerId: string, kind: "audio" | "video", isGroup?: boolean, groupId?: string) => {
+    if (!meRef.current) return;
+    if (callRef.current) { toast("正在进行其他通话", "warn"); return; }
+    const peer = dbRef.current.users.find((u) => u.id === peerId);
+    if (peer && !peer.online && !isGroup) { toast(`${peer.name} 当前离线，无法接通`, "warn"); return; }
+    const callId = uid();
+    setCallState({ id: callId, type: kind, dir: "out", peerId, status: "ringing", muted: false, camOff: false, sharing: false, quality: "auto", isGroup, groupId });
+    bus.post({ t: "call-offer", callId, from: meRef.current, fromName: me?.name || "", to: peerId, kind, isGroup, groupId });
+    playDing("call");
+    setTimeout(() => { if (callRef.current?.id === callId && callRef.current.status === "ringing") finishCall("对方无应答"); }, 30000);
+  }, [toast, finishCall]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const acceptCall = useCallback(() => {
-    mut((p) => ({ call: p.call ? { ...p.call, status: "active", start: Date.now() } : p.call }));
-  }, [mut]);
+    const c = callRef.current; if (!c || c.dir !== "in") return;
+    acceptedRef.current = true;
+    bus.post({ t: "call-accept", callId: c.id, to: c.peerId });
+    newRtc(); /* offer 到达后在总线回调中完成应答 */
+  }, [newRtc]);
 
   const declineCall = useCallback(() => {
-    pushLog("info", "已拒绝通话邀请");
-    mut(() => ({ call: null }));
-  }, [mut, pushLog]);
+    const c = callRef.current; if (!c) return;
+    if (c.dir === "in") bus.post({ t: "call-reject", callId: c.id, to: c.peerId });
+    finishCall("", false);
+  }, [finishCall]);
 
   const endCall = useCallback(() => {
-    const st = ref.current;
-    if (st.call?.status === "active" && st.call.start) {
-      const dur = Math.round((Date.now() - st.call.start) / 1000);
-      const peerName = st.users.find((u) => u.id === st.call!.peerId)?.name || "群组";
-      mut((p) => ({
-        callLogs: [{ id: uid(), time: Date.now(), peer: peerName, type: p.call!.type === "audio" ? "语音" : "视频", dur, dir: p.call!.dir === "out" ? "呼出" : "呼入" }, ...p.callLogs],
-        call: null,
-      }));
-      toast(`通话结束 · 时长 ${String(Math.floor(dur / 60)).padStart(2, "0")}:${String(dur % 60).padStart(2, "0")}`, "info");
-      pushLog("info", `通话结束，时长 ${dur}s（${peerName}）`);
-    } else mut(() => ({ call: null }));
-  }, [mut, pushLog, toast]);
+    const c = callRef.current; if (!c) return;
+    bus.post({ t: "call-end", callId: c.id });
+    finishCall("通话已结束", false);
+  }, [finishCall]);
 
-  const setCall = useCallback((p2: Partial<CallState>) => {
-    mut((p) => ({ call: p.call ? { ...p.call, ...p2 } : p.call }));
+  const setCall = useCallback((patch: Partial<CallState>) => {
+    setCallState((c) => {
+      if (!c) return c;
+      const next = { ...c, ...patch };
+      const rtc = rtcRef.current;
+      if (patch.muted !== undefined) rtc?.toggleMute(patch.muted);
+      if (patch.camOff !== undefined) rtc?.toggleCam(patch.camOff);
+      if (patch.quality !== undefined) rtc?.setQuality(patch.quality);
+      if (patch.sharing !== undefined && rtc) {
+        rtc.shareScreen(patch.sharing).catch(() => toast("屏幕共享启动失败（权限被拒绝）", "err"));
+      }
+      return next;
+    });
+  }, [toast]);
+
+  /* ---------------- 总线事件 ---------------- */
+  useEffect(() => {
+    const off = bus.on(async (e) => {
+      const myId = meRef.current;
+      switch (e.t) {
+        case "msg": {
+          if (dbRef.current.messages.some((m) => m.id === e.msg.id)) return;
+          mut((d) => ({ ...d, messages: capMsgs([...d.messages, e.msg]) }), false);
+          if (!myId || e.msg.senderId === myId) return;
+          const conv = e.msg.convId;
+          const relevant = conv.startsWith("g:")
+            ? dbRef.current.groups.some((g) => gId(g.id) === conv && g.memberIds.includes(myId))
+            : conv.includes(myId);
+          if (!relevant) return;
+          if (actRef.current === conv) {
+            mut((d) => ({ ...d, meta: touchMeta(d.meta, myId, conv, { lastRead: e.msg.time }) }), false);
+            bus.post({ t: "read", convId: conv, readerId: myId, upTo: e.msg.time });
+          } else {
+            const muted = dbRef.current.meta[myId]?.[conv]?.muted;
+            if (setRef.current.sound && !muted) playDing();
+            if (setRef.current.notify && "Notification" in window && Notification.permission === "granted" && document.hidden) {
+              const sender = dbRef.current.users.find((u) => u.id === e.msg.senderId)?.name || "新消息";
+              try { new Notification(`广电通 · ${sender}`, { body: setRef.current.notifyPreview ? (e.msg.text || `[${e.msg.type}]`) : "你收到一条新消息" }); } catch { /* noop */ }
+            }
+          }
+          break;
+        }
+        case "read": {
+          if (!myId || e.readerId === myId) return;
+          mut((d) => ({
+            ...d,
+            messages: d.messages.map((m) =>
+              m.convId === e.convId && m.senderId === myId && m.time <= e.upTo && m.status !== "read" ? { ...m, status: "read" } : m),
+          }), false);
+          break;
+        }
+        case "typing": {
+          if (!myId || e.userId === myId) return;
+          setTyping((t) => ({ ...t, [e.convId]: e.userId }));
+          clearTimeout(typingTimers.current[e.convId]);
+          typingTimers.current[e.convId] = setTimeout(() => setTyping((t) => ({ ...t, [e.convId]: "" })), 2600);
+          break;
+        }
+        case "db": {
+          setDb(loadDB());
+          break;
+        }
+        case "kick": {
+          if (e.userId === myId) logout("您已被管理员强制下线");
+          break;
+        }
+        case "call-offer": {
+          if (e.to !== myId) return;
+          if (callRef.current) { bus.post({ t: "call-busy", callId: e.callId, to: e.from }); return; }
+          setCallState({ id: e.callId, type: e.kind, dir: "in", peerId: e.from, status: "ringing", muted: false, camOff: false, sharing: false, quality: "auto", isGroup: e.isGroup, groupId: e.groupId });
+          playDing("call");
+          setTimeout(() => { const c = callRef.current; if (c?.id === e.callId && c.status === "ringing") finishCall("来电未接听", false); }, 30000);
+          break;
+        }
+        case "call-busy": {
+          if (callRef.current?.id === e.callId && callRef.current.dir === "out") finishCall("对方忙线中，请稍后再拨");
+          break;
+        }
+        case "call-accept": {
+          const c = callRef.current;
+          if (!c || c.id !== e.callId) return;
+          if (c.dir === "out") {
+            const rtc = newRtc();
+            try { await rtc.startAsCaller(e.callId, c.type); } catch { finishCall("无法访问摄像头/麦克风，通话取消"); }
+          } else finishCall("对方已在其他窗口接听", false);
+          break;
+        }
+        case "call-reject": {
+          if (callRef.current?.id === e.callId && callRef.current.dir === "out") finishCall("对方已拒绝");
+          break;
+        }
+        case "call-end": {
+          if (callRef.current?.id === e.callId) finishCall("对方已挂断", false);
+          break;
+        }
+        case "sdp": {
+          const c = callRef.current; if (!c || c.id !== e.callId || !rtcRef.current) return;
+          if (e.sdp.type === "offer" && c.dir === "in" && acceptedRef.current) {
+            try {
+              await rtcRef.current.acceptWithOffer(e.callId, c.type, e.sdp);
+              setCallState((x) => (x && x.id === e.callId ? { ...x, status: "active", start: Date.now() } : x));
+            } catch { finishCall("媒体设备初始化失败"); }
+          } else if (e.sdp.type === "answer" && c.dir === "out") {
+            await rtcRef.current.onSdp(e.sdp);
+            setCallState((x) => (x && x.id === e.callId ? { ...x, status: "active", start: Date.now() } : x));
+          }
+          break;
+        }
+        case "ice": {
+          if (callRef.current?.id === e.callId) await rtcRef.current?.onIce(e.cand);
+          break;
+        }
+        default: break;
+      }
+    });
+    return off;
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  /* ---------------- 消息过期策略（真实执行） ---------------- */
+  useEffect(() => {
+    const run = () => {
+      const h = dbRef.current.config.expireHours;
+      if (h === "forever") return;
+      const cutoff = Date.now() - (h as number) * 3600e3;
+      const olds = dbRef.current.messages.filter((m) => m.time < cutoff);
+      if (olds.length) {
+        mut((d) => ({ ...d, messages: d.messages.filter((m) => m.time >= cutoff) }));
+        pushLog("info", `按过期策略（${h} 小时）自动清理 ${olds.length} 条历史消息`);
+      }
+    };
+    const t = setTimeout(run, 4000);
+    const iv = setInterval(run, 3600e3);
+    return () => { clearTimeout(t); clearInterval(iv); };
+  }, [mut, pushLog]);
+
+  /* ---------------- 管理 ---------------- */
+  const setSys = useCallback((patch: Partial<SysConfig>) => {
+    mut((d) => ({ ...d, config: { ...d.config, ...patch } }));
   }, [mut]);
 
-  /* ---------- 未读 / 会话信息 ---------- */
-  const unreadOf = useCallback((convId: string) => {
-    const st = ref.current;
-    const last = st.meta[convId]?.lastRead || 0;
-    return st.messages.filter((m) => m.convId === convId && m.senderId !== st.meId && m.time > last && !m.recalled && !(m.deletedFor || []).includes(st.meId!) && !st.blocked.includes(m.senderId)).length;
-  }, []);
+  const adminSetRole = useCallback((id: string, role: User["role"]) => {
+    mut((d) => ({ ...d, users: d.users.map((u) => (u.id === id ? { ...u, role } : u)) }));
+    pushLog("warn", `用户 ${dbRef.current.users.find((u) => u.id === id)?.name} 的角色已调整为 ${role}`);
+  }, [mut, pushLog]);
 
-  const convOf = useCallback((convId: string) => {
-    const st = ref.current;
-    if (convId.startsWith("g:")) {
-      const g = st.groups.find((x) => gId(x.id) === convId);
-      if (!g) return null;
-      return { title: g.name, sub: `${g.memberIds.length} 人`, hue: g.hue, avatarUrl: g.avatarUrl, isGroup: true, group: g };
-    }
-    const peerId = convId.replace("dm:", "").split(":").find((x) => x !== st.meId);
-    const peer = st.users.find((u) => u.id === peerId);
-    if (!peer) return null;
-    return { title: peer.name, sub: peer.online ? "在线" : "离线", hue: peer.hue, avatarUrl: peer.avatarUrl, isGroup: false, peer };
-  }, []);
-
-  /* ---------- 模拟引擎 ---------- */
-  const bootRef = useRef(false);
-  useEffect(() => {
-    if (!s.meId || bootRef.current) return;
-    bootRef.current = true;
-    /* 初始日志 */
-    ["UDP 广播已启动，正在发现局域网节点…", "发现 11 个在线节点，Mesh 组网完成", "WebSocket 通道已建立（内网直连）", "Cloudflare KV 同步通道就绪（外网辅助）", "本地 SQLite 数据库加载完成"].forEach((t, i) => {
-      later(() => pushLog("info", t), 300 + i * 700);
+  const adminResetPw = useCallback((id: string) => {
+    hashPw("123456").then((h) => {
+      mut((d) => ({ ...d, users: d.users.map((u) => (u.id === id ? { ...u, password: h } : u)) }));
     });
-    /* 模拟来电 */
-    later(() => {
-      const cur = ref.current;
-      if (cur.call) return;
-      mut(() => ({ call: { id: uid(), type: "audio", dir: "in", peerId: "u_wym", status: "ringing", muted: false, camOff: false, sharing: false, quality: "auto" } }));
-      later(() => {
-        const c2 = ref.current;
-        if (c2.call?.dir === "in" && c2.call.status === "ringing") {
-          mut(() => ({ call: null }));
-          toast("王一明的语音通话未接听", "info");
-          pushLog("info", "未接来电：王一明（语音）");
-        }
-      }, 24000);
-    }, 16000);
+    pushLog("warn", `已重置 ${dbRef.current.users.find((u) => u.id === id)?.name} 的密码为 123456`);
+    toast("已重置为初始密码 123456", "ok");
+  }, [mut, pushLog, toast]);
 
-    const presence = window.setInterval(() => {
-      const cur = ref.current;
-      if (!cur.meId) return;
-      const seeds = cur.users.filter((u) => u.isSeed);
-      const pick = seeds[Math.floor(Math.random() * seeds.length)];
-      if (!pick) return;
-      const goOnline = Math.random() < 0.72;
-      if (pick.online === goOnline) return;
-      mut((p) => ({ users: p.users.map((u) => (u.id === pick.id ? { ...u, online: goOnline, devices: goOnline ? [Math.random() < 0.2 ? "mobile" as const : "pc" as const] : [] } : u)) }));
-      pushLog("info", `节点状态变更：${pick.name} ${goOnline ? "上线（UDP 心跳恢复）" : "离线（心跳超时移除）"}`);
-    }, 9000);
+  const adminForceOffline = useCallback((id: string) => {
+    bus.post({ t: "kick", userId: id });
+    pushLog("warn", `已强制下线用户 ${dbRef.current.users.find((u) => u.id === id)?.name}`);
+    toast("已发送强制下线指令", "ok");
+  }, [pushLog, toast]);
 
-    const ambient = window.setInterval(() => {
-      const cur = ref.current;
-      if (!cur.meId || Math.random() > 0.62) return;
-      const myGroups = cur.groups.filter((g) => g.memberIds.includes(cur.meId!));
-      const g = myGroups[Math.floor(Math.random() * myGroups.length)];
-      if (!g) return;
-      const others = g.memberIds.filter((m) => m !== cur.meId && !cur.blocked.includes(m));
-      const who = cur.users.find((u) => u.id === others[Math.floor(Math.random() * others.length)] && u.online);
-      if (!who) return;
-      const pick = GROUP_POOL[Math.floor(Math.random() * GROUP_POOL.length)];
-      const withImg = Math.random() < 0.14;
-      const msg: Message = {
-        id: uid(), convId: gId(g.id), senderId: who.id, type: withImg ? "image" : "text",
-        text: withImg ? "新栏目宣传海报初稿，大家提提意见" : pick.t, time: Date.now(), status: "read",
-        fileMeta: withImg ? { name: "宣传海报_初稿.jpg", size: 691221, mime: "image/jpeg", url: IMG.poster, seed: true } : undefined,
-      };
-      mut((p) => ({ messages: [...p.messages, msg] }));
-      if (cur.activeConvId !== gId(g.id)) notifyIncoming(`【${g.name}】${who.name}`, msg.text, gId(g.id));
-      pushLog("info", `收到群消息（${g.name} ← ${who.name}），Mesh 同步落库`);
-    }, 26000);
+  const adminToggleDisable = useCallback((id: string) => {
+    const u = dbRef.current.users.find((x) => x.id === id);
+    mut((d) => ({ ...d, users: d.users.map((x) => (x.id === id ? { ...x, disabled: !x.disabled } : x)) }));
+    if (u?.disabled) return;
+    bus.post({ t: "kick", userId: id });
+    pushLog("warn", `账号 ${u?.name} 已被禁用`);
+  }, [mut, pushLog]);
 
-    const dmAmbient = window.setInterval(() => {
-      const cur = ref.current;
-      if (!cur.meId || Math.random() > 0.35) return;
-      const candidates = cur.users.filter((u) => u.isSeed && u.online && !cur.blocked.includes(u.id));
-      const who = candidates[Math.floor(Math.random() * candidates.length)];
-      if (!who) return;
-      const text = ["在忙吗？有个事想请教一下。", "明天的排班表你看了吗？", "刚发的文件收到了吗？", "下午一起去食堂？"][Math.floor(Math.random() * 4)];
-      const conv = dmId(cur.meId, who.id);
-      const msg: Message = { id: uid(), convId: conv, senderId: who.id, type: "text", text, time: Date.now(), status: "read" };
-      mut((p) => ({ messages: [...p.messages, msg] }));
-      if (cur.activeConvId !== conv) notifyIncoming(who.name, text, conv);
-    }, 70000);
+  const adminRemoveUser = useCallback((id: string) => {
+    const u = dbRef.current.users.find((x) => x.id === id);
+    bus.post({ t: "kick", userId: id });
+    mut((d) => ({ ...d, users: d.users.filter((x) => x.id !== id) }));
+    pushLog("error", `账号「${u?.name}」已被删除`);
+    toast(`账号「${u?.name}」已删除`, "warn");
+  }, [mut, pushLog, toast]);
 
-    const logLoop = window.setInterval(() => {
-      const pick = LOG_POOL[Math.floor(Math.random() * LOG_POOL.length)];
-      const text = pick[1].replace("{n}", String(Math.floor(Math.random() * 240) + 10)).replace("{ms}", String(Math.floor(Math.random() * 40) + 1)).replace("{k}", String(Math.floor(Math.random() * 12) + 2));
-      pushLog(pick[0] as LogEntry["level"], text);
-    }, 13000);
+  const adminAddUser = useCallback(async (name: string, dept: string): Promise<string | null> => {
+    const n = name.trim();
+    if (!n) return "请输入姓名";
+    if (dbRef.current.users.some((u) => u.name === n)) return "该姓名已存在";
+    const nu: User = {
+      id: uid(), name: n, password: await hashPw("123456"), department: dept || "未分组", employeeId: "", phone: "", email: "",
+      signature: "", role: "user", online: false, devices: [], hue: Math.floor(Math.random() * 360),
+      privacy: { department: true, employeeId: true, phone: true, email: true, signature: true }, createdAt: Date.now(),
+    };
+    mut((d) => ({ ...d, users: [...d.users, nu] }));
+    pushLog("auth", `管理员创建账号「${n}」（初始密码 123456）`);
+    toast(`账号已创建，初始密码 123456`, "ok");
+    return null;
+  }, [mut, pushLog, toast]);
 
-    const ints = [presence, ambient, dmAmbient, logLoop];
-    return () => ints.forEach(clearInterval);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [s.meId]);
+  const broadcastNotice = useCallback((text: string, target?: string) => {
+    if (!meRef.current) return;
+    const targets = target ? [target] : dbRef.current.users.filter((u) => u.id !== meRef.current).map((u) => u.id);
+    targets.forEach((t, i) => {
+      const msg: Message = { id: uid(), convId: dmId(meRef.current!, t), senderId: meRef.current!, type: "notice", text, time: Date.now() + i, status: "sent" };
+      mut((d) => ({ ...d, messages: capMsgs([...d.messages, msg]) }), false);
+      bus.post({ t: "msg", msg, fromSid: bus.sid });
+    });
+    pushLog("info", `系统通知已发送（${target ? "定向" : "全员"}，${targets.length} 人）`);
+    toast(`通知已送达 ${targets.length} 位用户`, "ok");
+  }, [mut, pushLog, toast]);
 
-  /* 登出后允许下次重新初始化模拟 */
-  useEffect(() => { if (!s.meId) bootRef.current = false; }, [s.meId]);
-
-  /* 主题色初始化 */
-  useEffect(() => {
-    const c = THEME_COLORS[s.sys.themeColor];
-    if (c) {
-      document.documentElement.style.setProperty("--brand-a", c.a);
-      document.documentElement.style.setProperty("--brand-b", c.b);
+  const scheduleNotice = useCallback((text: string, when: string, target: string) => {
+    const item = { id: uid(), text, time: when, target };
+    setNoticeSchedule((l) => [...l, item]);
+    const delay = new Date(when).getTime() - Date.now();
+    if (delay > 0) {
+      setTimeout(() => {
+        setNoticeSchedule((l) => l.filter((x) => x.id !== item.id));
+        broadcastNotice(text, target || undefined);
+      }, delay);
     }
-  }, [s.sys.themeColor]);
+    toast("已加入定时队列", "ok");
+  }, [broadcastNotice, toast]);
 
-  const me = useMemo(() => s.users.find((u) => u.id === s.meId) || null, [s.users, s.meId]);
+  /* ---------------- 备份（真实数据快照） ---------------- */
+  const saveSnaps = useCallback((list: { meta: BackupEntry; data: string }[]) => {
+    try { localStorage.setItem(SNAP_KEY, JSON.stringify(list.slice(0, 3))); } catch { /* 超额则仅保留元数据 */ }
+  }, []);
 
+  const backupNow = useCallback(() => {
+    const d = dbRef.current;
+    const data = JSON.stringify({ ...d, messages: d.messages.slice(-400) });
+    const meta: BackupEntry = { id: uid(), time: Date.now(), size: fmtSize(data.length), auto: false };
+    const blob = new Blob([data], { type: "application/json" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url; a.download = `广电通备份_${new Date(meta.time).toLocaleString("zh-CN").replace(/[/:]/g, "-")}.json`;
+    document.body.appendChild(a); a.click();
+    setTimeout(() => { URL.revokeObjectURL(url); a.remove(); }, 1000);
+    let snaps: { meta: BackupEntry; data: string }[] = [];
+    try { snaps = JSON.parse(localStorage.getItem(SNAP_KEY) || "[]"); } catch { /* noop */ }
+    snaps = [{ meta, data }, ...snaps].slice(0, 3);
+    saveSnaps(snaps);
+    setBackups(snaps.map((s) => s.meta));
+    pushLog("info", "数据库已手动备份（JSON 文件已下载）");
+    toast("备份完成，JSON 文件已开始下载", "ok");
+  }, [pushLog, toast, saveSnaps]);
+
+  const restoreBackup = useCallback((id: string) => {
+    let snaps: { meta: BackupEntry; data: string }[] = [];
+    try { snaps = JSON.parse(localStorage.getItem(SNAP_KEY) || "[]"); } catch { /* noop */ }
+    const s = snaps.find((x) => x.meta.id === id);
+    if (!s) { toast("快照数据不存在", "err"); return; }
+    try {
+      const parsed = JSON.parse(s.data) as DB;
+      dbRef.current = parsed;
+      saveDBNow(parsed);
+      bus.post({ t: "db" });
+      setDb(parsed);
+      pushLog("warn", `数据库已恢复至 ${new Date(id === s.meta.id ? s.meta.time : Date.now()).toLocaleString("zh-CN")} 的快照`);
+      toast("数据已恢复", "ok");
+    } catch { toast("快照数据损坏，恢复失败", "err"); }
+  }, [pushLog, toast]);
+
+  const deleteBackup = useCallback((id: string) => {
+    let snaps: { meta: BackupEntry; data: string }[] = [];
+    try { snaps = JSON.parse(localStorage.getItem(SNAP_KEY) || "[]"); } catch { /* noop */ }
+    snaps = snaps.filter((x) => x.meta.id !== id);
+    saveSnaps(snaps);
+    setBackups(snaps.map((s) => s.meta));
+    toast("备份已删除", "ok");
+  }, [saveSnaps, toast]);
+
+  const cleanOrphans = useCallback(async (): Promise<number> => {
+    const used = new Set(dbRef.current.messages.map((m) => m.fileMeta?.idb).filter(Boolean) as string[]);
+    return new Promise((res) => {
+      const r = indexedDB.open("gdt_files", 1);
+      r.onsuccess = () => {
+        const dbr = r.result;
+        try {
+          const tx = dbr.transaction("blobs", "readwrite");
+          const store = tx.objectStore("blobs");
+          const kq = store.getAllKeys();
+          kq.onsuccess = () => {
+            const keys = (kq.result as string[]).filter((k) => !used.has(k));
+            keys.forEach((k) => store.delete(k));
+            tx.oncomplete = () => res(keys.length);
+          };
+          kq.onerror = () => res(0);
+        } catch { res(0); }
+      };
+      r.onerror = () => res(0);
+    });
+  }, []);
+
+  /* ---------------- 上下文 ---------------- */
   const value: Ctx = {
-    ...s, me, toast, register, login, logout, openConv, setDraft, togglePin, toggleMute,
-    send, recall, delMsg, forward, toggleFav, blockUser, unblockUser, starUser,
-    updateProfile, setPrivacy, changePassword, createGroup, setGroupNotice, renameGroup,
-    kickMember, promoteAdmin, transferOwner, toggleMuteAll, leaveGroup, dismissGroup, inviteMembers,
-    updateSettings, adminToggleDisable, adminResetPw, adminSetRole, adminForceOffline,
-    adminRemoveUser, adminAddUser, broadcastNotice, scheduleNotice, setSys, backupNow,
-    restoreBackup, pushLog, startCall, acceptCall, declineCall, endCall, setCall, unreadOf, convOf,
+    me, users, groups: db.groups, messages: db.messages, meta, favorites: db.favs, blocked,
+    logs: db.logs, backups, sys: db.config, settings, typing, call, toasts, activeConvId,
+    callLogs, noticeSchedule, sessions: peers, remoteStream, localStream: rtcRef.current?.local || null,
+    toast, login, register, logout,
+    send, sendFile, sendVoice, downloadFile, sendTyping, recall, delMsg, toggleFav, isFav, forward,
+    openConv, setDraft, togglePin, toggleMute, unreadOf, convOf,
+    starUser, blockUser, unblockUser, updateProfile, setPrivacy, changePassword, updateSettings,
+    createGroup, renameGroup, setGroupNotice, inviteMembers, kickMember, promoteAdmin, transferOwner,
+    toggleMuteAll, setJoinConfirm, leaveGroup, dismissGroup,
+    startCall, acceptCall, declineCall, endCall, setCall,
+    pushLog, setSys, adminSetRole, adminResetPw, adminForceOffline, adminToggleDisable, adminRemoveUser,
+    adminAddUser, broadcastNotice, scheduleNotice, backupNow, restoreBackup, deleteBackup, cleanOrphans,
   };
-  return <C.Provider value={value}>{children}</C.Provider>;
+
+  return <AppCtx.Provider value={value}>{children}</AppCtx.Provider>;
 }

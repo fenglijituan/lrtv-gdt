@@ -1,7 +1,7 @@
 import React, { useMemo, useState } from "react";
 import type { Message, ViewTab } from "../types";
 import { useApp } from "../store";
-import { Avatar, Badge, DeviceIcons, RoleTag, SectionTitle } from "./ui";
+import { Avatar, Badge, BlobImg, DeviceIcons, RoleTag, SectionTitle } from "./ui";
 import {
   IBellOff, IBroom, IChevD, IChevR, IFile, IImage, ILocation, IMic, IPin, IPlus,
   ISearch, IStarFill, IUsers, IVideo, IFileAudio, IClock, IFolder,
@@ -231,7 +231,7 @@ export default function MidPanel({
                 <div className="text-[13px] font-bold text-ink dark:text-slate-100">本地文件库</div>
                 <div className="font-mono text-[11px] text-slate-500 dark:text-slate-400">{files.length} 个文件 · {fmtSize(totalSize)}</div>
               </div>
-              <button onClick={() => app.toast("已清理过期缓存文件，释放 128.4 MB", "ok")} className="flex items-center gap-1 rounded-lg bg-white/70 px-2.5 py-1.5 text-[11.5px] font-bold text-slate-500 shadow-sm transition hover:text-brandv dark:bg-night3 dark:text-slate-300">
+              <button onClick={async () => { const n = await app.cleanOrphans(); app.toast(n ? `已清理 ${n} 个无引用文件块` : "存储很干净，没有可清理的孤儿文件", "ok"); }} className="flex items-center gap-1 rounded-lg bg-white/70 px-2.5 py-1.5 text-[11.5px] font-bold text-slate-500 shadow-sm transition hover:text-brandv dark:bg-night3 dark:text-slate-300">
                 <IBroom size={13} />清理
               </button>
             </div>
@@ -244,11 +244,11 @@ export default function MidPanel({
             <div className="space-y-1.5">
               {files.map(({ m, kind }) => (
                 <div key={m.id} className="card flex items-center gap-2.5 px-3 py-2.5 transition hover:shadow-md">
-                  {m.type === "image" && m.fileMeta?.url ? (
-                    <img src={m.fileMeta.url} alt="" className="h-10 w-10 shrink-0 rounded-lg object-cover" />
-                  ) : m.type === "video" && m.fileMeta?.url ? (
+                  {m.type === "image" ? (
+                    <BlobImg idb={m.fileMeta?.idb} url={m.fileMeta?.url} className="h-10 w-10 shrink-0 rounded-lg object-cover" />
+                  ) : m.type === "video" ? (
                     <div className="relative h-10 w-10 shrink-0 overflow-hidden rounded-lg">
-                      <img src={m.fileMeta.url} alt="" className="h-full w-full object-cover" />
+                      <BlobImg idb={m.fileMeta?.idb} url={m.fileMeta?.url} className="h-full w-full object-cover" />
                       <span className="absolute inset-0 flex items-center justify-center bg-black/35 text-white"><IVideo size={15} /></span>
                     </div>
                   ) : m.type === "voice" ? (
@@ -266,7 +266,7 @@ export default function MidPanel({
                       <span>{timeLabel(m.time)}</span>
                     </div>
                   </div>
-                  <button onClick={() => app.toast(`开始下载「${m.fileMeta!.name}」`, "ok")} className="rounded-lg p-2 text-slate-400 transition hover:bg-slate-100 hover:text-brandv dark:hover:bg-night3"><IDownloadMini /></button>
+                  <button onClick={() => app.downloadFile(m)} title="下载到本地" className="rounded-lg p-2 text-slate-400 transition hover:bg-slate-100 hover:text-brandv dark:hover:bg-night3"><IDownloadMini /></button>
                 </div>
               ))}
             </div>

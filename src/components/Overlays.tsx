@@ -1,7 +1,7 @@
 import React, { useEffect, useMemo, useState } from "react";
 import type { Message } from "../types";
 import { useApp, ADMIN_PASSWORD } from "../store";
-import { Avatar, Badge, DeviceIcons, Modal, RoleTag, Toggle } from "./ui";
+import { Avatar, Badge, DeviceIcons, Modal, RoleTag, Toggle , useBlobUrl } from "./ui";
 import {
   IAlert, IBell, ICheck, IChevR, IClose, ICrown, IDownload, IFile, IImage, ILock,
   IMegaphone, IMic, IMicOff, ICam, ICamOff, IPause, IPhone, IPhoneEnd, IPlay, IQr,
@@ -183,8 +183,7 @@ export const GroupPanel = ({ groupId, onClose, onMsg, onProfile, onCall }: { gro
         {/* 群管理 */}
         <div className="mt-3 space-y-2 rounded-xl border border-slate-100 p-3 dark:border-night3">
           <Row label="入群需确认" desc="新成员需被邀请人同意">
-            <Toggle on={g.joinNeedConfirm} onChange={(v) => { app.toast(v ? "已开启入群确认" : "新成员将自动加入", "info"); }} />
-          </Row>
+              <Toggle on={g.joinNeedConfirm} onChange={(v) => { app.setJoinConfirm(g.id, v); app.toast(v ? "已开启入群确认" : "新成员将自动加入", "info"); }} />          </Row>
           {isAdmin && (
             <Row label="全员禁言" desc="仅群主和管理员可发言">
               <Toggle on={g.muteAll} onChange={() => app.toggleMuteAll(g.id)} />
@@ -294,37 +293,27 @@ export const Lightbox = ({ url, onClose }: { url: string; onClose: () => void })
   </div>
 );
 
-/* ================= 视频播放 ================= */
+/* ================= 视频播放（真实本地视频文件） ================= */
+const useVideoSrc = (m: Message) => {
+  const blob = useBlobUrl(m.fileMeta?.idb);
+  return blob || m.fileMeta?.url;
+};
 export const VideoModal = ({ m, onClose }: { m: Message; onClose: () => void }) => {
-  const [playing, setPlaying] = useState(true);
-  const [prog, setProg] = useState(0);
-  const dur = m.duration || 45;
-  useEffect(() => {
-    if (!playing) return;
-    const iv = window.setInterval(() => setProg((p) => (p >= 100 ? (setPlaying(false), 0) : p + 100 / (dur * 10))), 100);
-    return () => clearInterval(iv);
-  }, [playing, dur]);
-  const t = Math.floor((prog / 100) * dur);
+  const src = useVideoSrc(m);
   return (
     <div className="a-overlay fixed inset-0 z-[70] flex items-center justify-center bg-black/88 p-6 backdrop-blur-sm" onClick={onClose}>
       <div className="a-pop w-[680px] max-w-full overflow-hidden rounded-2xl bg-slate-950 shadow-2xl" onClick={(e) => e.stopPropagation()}>
-        <div className="relative">
-          <img src={m.fileMeta?.url} alt="" className="h-[380px] w-full object-cover" />
-          <div className="absolute inset-0 bg-gradient-to-t from-black/70 via-transparent to-black/30" />
-          {!playing && (
-            <button onClick={() => setPlaying(true)} className="absolute inset-0 m-auto flex h-16 w-16 items-center justify-center rounded-full bg-white/90 text-slate-900 shadow-2xl transition hover:scale-110"><IPlay size={26} /></button>
-          )}
-          {playing && <span className="a-blink absolute left-4 top-4 flex items-center gap-1.5 rounded-full bg-red-600 px-2.5 py-1 text-[11px] font-bold text-white"><span className="h-1.5 w-1.5 rounded-full bg-white" /> 内网流播放中</span>}
-          <div className="absolute bottom-0 left-0 right-0 p-4">
-            <div className="h-1.5 cursor-pointer overflow-hidden rounded-full bg-white/25" onClick={(e) => { const r = e.currentTarget.getBoundingClientRect(); setProg(((e.clientX - r.left) / r.width) * 100); }}>
-              <div className="grad-brand-h h-full rounded-full" style={{ width: `${prog}%` }} />
-            </div>
-            <div className="mt-2 flex items-center gap-3 text-white">
-              <button onClick={() => setPlaying(!playing)} className="rounded-full bg-white/15 p-2 hover:bg-white/30">{playing ? <IPause size={15} /> : <IPlay size={15} />}</button>
-              <span className="font-mono text-[12px]">{String(Math.floor(t / 60)).padStart(2, "0")}:{String(t % 60).padStart(2, "0")} / {String(Math.floor(dur / 60)).padStart(2, "0")}:{String(dur % 60).padStart(2, "0")}</span>
-              <span className="ml-auto truncate text-[13px] font-bold">{m.fileMeta?.name}</span>
-            </div>
+        {src ? (
+          <video src={src} controls autoPlay playsInline className="max-h-[70vh] w-full bg-black" />
+        ) : (
+          <div className="flex h-[220px] flex-col items-center justify-center gap-2 text-slate-500">
+            <IVideo size={30} className="opacity-50" />
+            <span className="text-[12.5px]">视频数据加载中…</span>
           </div>
+        )}
+        <div className="flex items-center justify-between gap-3 px-4 py-3 text-white">
+          <span className="truncate text-[13px] font-bold">{m.fileMeta?.name || "视频消息"}</span>
+          <span className="shrink-0 font-mono text-[10.5px] text-slate-500">本地存储 · 真实文件播放</span>
         </div>
       </div>
     </div>
@@ -341,6 +330,9 @@ export const CallUI = () => {
     const iv = window.setInterval(() => force((x) => x + 1), 1000);
     return () => clearInterval(iv);
   }, [call]);
+  /* 真实媒体流绑定 */
+  const bindRemote = (el: HTMLVideoElement | null) => { if (el && app.remoteStream) el.srcObject = app.remoteStream; };
+  const bindLocal = (el: HTMLVideoElement | null) => { if (el && app.localStream) el.srcObject = app.localStream; };
   if (!call) return null;
   const peer = app.users.find((u) => u.id === call.peerId);
   const grp = call.groupId ? app.groups.find((g) => g.id === call.groupId) : undefined;
@@ -388,32 +380,37 @@ export const CallUI = () => {
           {call.type === "video" ? (
             <>
               <div className="relative flex h-[300px] items-center justify-center overflow-hidden rounded-2xl border border-white/10 bg-slate-800">
-                {call.camOff ? (
-                  <div className="text-center text-slate-400"><ICamOff size={34} className="mx-auto" /><div className="mt-2 text-[12.5px] font-bold">摄像头已关闭</div></div>
-                ) : call.sharing ? (
-                  <div className="flex h-full w-full flex-col items-center justify-center bg-slate-900">
-                    <IScreenShare size={38} className="text-brandv" />
-                    <div className="mt-2 text-[13px] font-bold text-white">正在共享屏幕</div>
-                    <div className="mt-1 font-mono text-[11px] text-slate-400">1920×1080 · 30fps · 内网直传</div>
-                  </div>
+                {app.remoteStream ? (
+                  <video ref={bindRemote} autoPlay playsInline className="h-full w-full object-cover" />
                 ) : (
                   <>
                     <div className="absolute inset-0 opacity-40" style={{ background: `linear-gradient(135deg, hsl(${peer?.hue || 200} 60% 30%), hsl(${((peer?.hue || 200) + 60) % 360} 55% 18%))` }} />
                     <div className="a-float"><Avatar user={peer} size={92} /></div>
-                    <span className="absolute bottom-3 left-3 rounded-full bg-black/45 px-2.5 py-1 text-[11.5px] font-bold text-white">{title}</span>
-                    <span className="absolute right-3 top-3 flex items-center gap-1 rounded-full bg-black/45 px-2 py-0.5 font-mono text-[10px] text-emerald-300"><span className="h-1.5 w-1.5 rounded-full bg-emerald-400" /> 1080p</span>
                   </>
                 )}
+                <span className="absolute bottom-3 left-3 rounded-full bg-black/45 px-2.5 py-1 text-[11.5px] font-bold text-white">{title}</span>
+                <span className="absolute right-3 top-3 flex items-center gap-1 rounded-full bg-black/45 px-2 py-0.5 font-mono text-[10px] text-emerald-300">
+                  <span className={`h-1.5 w-1.5 rounded-full ${call.status === "active" ? "bg-emerald-400" : "bg-amber-400 a-blink"}`} />
+                  {call.status === "active" ? "P2P 已连接" : "呼叫中"}{call.sharing ? " · 屏幕共享" : ""}
+                </span>
               </div>
               <div className="relative flex h-[300px] items-center justify-center overflow-hidden rounded-2xl border border-white/10 bg-slate-800">
-                <div className="absolute inset-0 opacity-50 grad-brand" />
-                <Avatar user={app.me!} size={80} />
+                {app.localStream && !call.camOff ? (
+                  <video ref={bindLocal} autoPlay playsInline muted className="h-full w-full -scale-x-100 object-cover" />
+                ) : (
+                  <>
+                    <div className="absolute inset-0 opacity-50 grad-brand" />
+                    <Avatar user={app.me!} size={80} />
+                  </>
+                )}
                 <span className="absolute bottom-3 left-3 rounded-full bg-black/45 px-2.5 py-1 text-[11.5px] font-bold text-white">我（本机摄像头）</span>
                 {call.muted && <span className="absolute right-3 top-3 rounded-full bg-black/45 p-1.5 text-red-300"><IMicOff size={13} /></span>}
               </div>
             </>
           ) : (
-            <div className="flex h-[220px] flex-col items-center justify-center rounded-2xl border border-white/10 bg-slate-800/80">
+            <div className="relative flex h-[220px] flex-col items-center justify-center rounded-2xl border border-white/10 bg-slate-800/80">
+              {/* 语音通话的远端音频由此元素真实播放 */}
+              <video ref={bindRemote} autoPlay playsInline className="hidden" />
               <div className="relative">
                 <span className="absolute inset-0 rounded-[30%]" style={{ animation: "ripple 2s ease-out infinite", background: "rgba(102,126,234,.35)" }} />
                 <Avatar user={call.isGroup ? undefined : peer} group={grp} size={96} />

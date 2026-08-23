@@ -1,78 +1,54 @@
-import React, { useMemo, useState } from "react";
+import React, { useState } from "react";
 import { useApp } from "../store";
-import { Logo, ICheck, IWifi, IServer, IGlobe, IDb, IShieldStar, IEye, IEyeOff, IArrowR } from "../icons";
-
-const NODES = [
-  { x: 12, y: 18, n: "DESKTOP-204", s: 1 }, { x: 30, y: 10, n: "DESKTOP-117", s: 1 },
-  { x: 52, y: 16, n: "编辑-03", s: 1 }, { x: 76, y: 9, n: "DESKTOP-093", s: 0.8 },
-  { x: 90, y: 22, n: "播控-01", s: 1 }, { x: 8, y: 48, n: "记者站-抚顺", s: 0.8 },
-  { x: 24, y: 62, n: "DESKTOP-156", s: 1 }, { x: 45, y: 72, n: "导播间-A", s: 1 },
-  { x: 66, y: 60, n: "DESKTOP-078", s: 0.8 }, { x: 86, y: 70, n: "广告-05", s: 1 },
-  { x: 15, y: 85, n: "DESKTOP-233", s: 0.8 }, { x: 58, y: 90, n: "机房-核心", s: 1.1 },
-  { x: 92, y: 46, n: "DESKTOP-141", s: 0.9 }, { x: 38, y: 38, n: "您的设备", s: 1.2 },
-];
-const LINKS = [[0, 1], [1, 2], [2, 3], [3, 4], [0, 5], [5, 6], [6, 7], [7, 8], [8, 9], [6, 10], [7, 11], [8, 12], [4, 12], [13, 2], [13, 7], [13, 1], [13, 8], [9, 12], [10, 11]];
+import { Logo, ICheck, IWifi, IServer, IGlobe, IDb, IShieldStar, IEye, IEyeOff, IArrowR, IPhone, IComputer } from "../icons";
 
 const FEATURES = [
   { ic: <IServer size={17} />, t: "去中心化 Mesh", d: "每台电脑既是客户端也是服务器" },
-  { ic: <IWifi size={17} />, t: "局域网 P2P 直连", d: "文件传输跑满内网带宽" },
-  { ic: <IGlobe size={17} />, t: "Cloudflare 外网辅助", d: "出差在外，消息照样同步" },
-  { ic: <IDb size={17} />, t: "本地 SQLite 存储", d: "数据不出内网，安全可控" },
+  { ic: <IWifi size={17} />, t: "真实实时总线", d: "多窗口消息、已读回执实时互联" },
+  { ic: <IGlobe size={17} />, t: "WebRTC P2P 通话", d: "音视频与屏幕共享真实直连" },
+  { ic: <IDb size={17} />, t: "本地持久存储", d: "IndexedDB + localStorage 真实落盘" },
 ];
 
 export default function Login() {
-  const { login, register } = useApp();
+  const { login, register, sessions, users } = useApp();
   const [tab, setTab] = useState<"login" | "reg">("login");
   const [name, setName] = useState("");
   const [pw, setPw] = useState("");
   const [pw2, setPw2] = useState("");
   const [showPw, setShowPw] = useState(false);
   const [err, setErr] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
   const [shake, setShake] = useState(0);
 
-  const mesh = useMemo(() => ({ NODES, LINKS }), []);
-
-  const submit = (e: React.FormEvent) => {
+  const submit = async (e: React.FormEvent) => {
     e.preventDefault();
-    setErr(null);
-    const r = tab === "login" ? login(name, pw) : register(name, pw, pw2);
+    if (busy) return;
+    setErr(null); setBusy(true);
+    const r = tab === "login" ? await login(name, pw) : await register(name, pw, pw2);
+    setBusy(false);
     if (r) { setErr(r); setShake((x) => x + 1); }
   };
 
+  const onlineNames = Array.from(new Set(sessions.map((s) => s.name)));
+
   return (
     <div className="relative flex min-h-full w-full items-center justify-center overflow-hidden bg-[#0e1020] p-4">
-      {/* 点阵网格 */}
       <div className="absolute inset-0 opacity-[0.5]" style={{ backgroundImage: "radial-gradient(rgba(140,150,220,.14) 1px, transparent 1px)", backgroundSize: "26px 26px" }} />
-      {/* Mesh 网络动画 */}
-      <svg className="absolute inset-0 h-full w-full" viewBox="0 0 100 100" preserveAspectRatio="none">
-        {mesh.LINKS.map(([a, b], i) => (
-          <line key={i} x1={NODES[a].x} y1={NODES[a].y} x2={NODES[b].x} y2={NODES[b].y}
-            stroke="rgba(130,145,255,.22)" strokeWidth="0.16" className="mesh-line" style={{ animationDelay: `${i * -1.3}s` }} vectorEffect="non-scaling-stroke" />
-        ))}
-      </svg>
-      {mesh.NODES.map((n, i) => (
-        <div key={n.n} className="a-float absolute -translate-x-1/2 -translate-y-1/2" style={{ left: `${n.x}%`, top: `${n.y}%`, animationDelay: `${i * 0.4}s` }}>
-          <div className="flex flex-col items-center gap-1.5">
-            <span className={`rounded-full ${n.n === "您的设备" ? "grad-brand pulse-ring" : "bg-[#2a2f52]"} block`} style={{ width: 9 * n.s, height: 9 * n.s, border: n.n === "您的设备" ? "none" : "1.5px solid rgba(140,150,255,.5)" }} />
-            <span className="whitespace-nowrap font-mono text-[10px] tracking-wide text-indigo-200/50">{n.n}</span>
-          </div>
-        </div>
-      ))}
-      <div className="pointer-events-none absolute inset-0" style={{ background: "radial-gradient(ellipse 60% 55% at 50% 45%, transparent 0%, rgba(10,12,26,.82) 100%)" }} />
+      <div className="pointer-events-none absolute inset-0" style={{ background: "radial-gradient(ellipse 62% 58% at 50% 45%, transparent 0%, rgba(10,12,26,.86) 100%)" }} />
 
-      {/* 主体 */}
       <div className="relative z-10 grid w-full max-w-[980px] items-center gap-10 lg:grid-cols-[1.1fr_420px]">
         {/* 品牌区 */}
         <div className="hidden text-white lg:block">
           <div className="a-fade-up flex items-center gap-4">
             <Logo size={62} />
             <div>
-              <div className="font-display text-[46px] leading-none tracking-wide" style={{ fontFamily: "var(--font-display)" }}>广电通</div>
+              <div className="text-[46px] leading-none tracking-wide" style={{ fontFamily: "var(--font-display)" }}>广电通</div>
               <div className="mt-1.5 font-mono text-[11px] tracking-[0.3em] text-indigo-300/80">LNRTV · LAN MESSENGER</div>
             </div>
           </div>
           <p className="a-fade-up mt-6 max-w-md text-[15px] leading-relaxed text-slate-300/90" style={{ animationDelay: ".08s" }}>
-            辽宁广播电视台企业级局域网即时通讯系统。<span className="text-indigo-200">断网不断联</span> —— 只要还在台里内网，消息、文件、音视频通话一切照常。
+            辽宁广播电视台企业级局域网即时通讯系统。本页面是<span className="text-indigo-200">真实运行</span>的通讯内核——
+            再开一个窗口注册另一个账号，即可实时互发消息、拨打真实的音视频电话。
           </p>
           <div className="stagger mt-8 grid max-w-md grid-cols-2 gap-3">
             {FEATURES.map((f) => (
@@ -82,10 +58,16 @@ export default function Login() {
               </div>
             ))}
           </div>
-          <div className="a-fade-up mt-8 flex items-center gap-5 font-mono text-[11.5px] text-slate-400" style={{ animationDelay: ".3s" }}>
-            <span className="flex items-center gap-1.5"><span className="h-2 w-2 rounded-full bg-emerald-400 shadow-[0_0_8px_#34d399]" /> 11 个节点在线</span>
-            <span>内网延迟 3ms</span>
-            <span>v1.0.0</span>
+          <div className="a-fade-up mt-8 space-y-2 font-mono text-[11.5px] text-slate-400" style={{ animationDelay: ".3s" }}>
+            <div className="flex items-center gap-2">
+              <span className="h-2 w-2 rounded-full bg-emerald-400 shadow-[0_0_8px_#34d399]" />
+              实时在线会话 {sessions.length + (users.length ? 1 : 0)} 个
+              {onlineNames.length > 0 && <span className="text-emerald-300/80">（{onlineNames.slice(0, 3).join("、")}{onlineNames.length > 3 ? "…" : ""}）</span>}
+            </div>
+            <div className="flex items-center gap-2 text-slate-500">
+              {sessions.some((s) => s.device === "mobile") ? <IPhone size={12} /> : <IComputer size={12} />}
+              已注册账号 {users.length} 个 · 首个账号自动成为超级管理员
+            </div>
           </div>
         </div>
 
@@ -140,21 +122,21 @@ export default function Login() {
                     {err}
                   </div>
                 )}
-                <button type="submit" className="grad-brand group mt-1 flex w-full items-center justify-center gap-2 rounded-xl py-2.5 text-[15px] font-bold text-white shadow-lg shadow-indigo-500/25 transition-transform duration-150 hover:scale-[1.015] active:scale-[0.99]">
-                  {tab === "login" ? "登录" : "注册并登录"}
-                  <IArrowR size={16} className="transition-transform group-hover:translate-x-0.5" />
+                <button type="submit" disabled={busy} className="grad-brand group mt-1 flex w-full items-center justify-center gap-2 rounded-xl py-2.5 text-[15px] font-bold text-white shadow-lg shadow-indigo-500/25 transition-transform duration-150 hover:scale-[1.015] active:scale-[0.99] disabled:opacity-60">
+                  {busy ? "验证中…" : tab === "login" ? "登录" : "注册并登录"}
+                  {!busy && <IArrowR size={16} className="transition-transform group-hover:translate-x-0.5" />}
                 </button>
               </form>
 
               <div className="mt-5 rounded-xl border border-dashed border-slate-200 bg-slate-50/70 px-3.5 py-3 text-[11.5px] leading-relaxed text-slate-500 dark:border-night3 dark:bg-night/40 dark:text-slate-400">
-                <div className="flex items-start gap-1.5"><ICheck size={13} className="mt-0.5 shrink-0 text-emerald-500" /> 首位注册用户将自动成为<b className="text-slate-600 dark:text-slate-300">超级管理员</b>，其余信息可稍后在个人设置中补充。</div>
-                <div className="mt-1 flex items-start gap-1.5"><IShieldStar size={13} className="mt-0.5 shrink-0 text-brandv" /> 管理后台：<kbd className="rounded bg-white px-1 font-mono text-[10.5px] shadow-sm dark:bg-night3">Ctrl + Shift + M</kbd> 唤出（密码自动填充）</div>
-                <div className="mt-1 flex items-start gap-1.5"><ICheck size={13} className="mt-0.5 shrink-0 text-emerald-500" /> 也可直接登录内置同事账号（如 王一明 / 张启航，密码 <b className="font-mono text-slate-600 dark:text-slate-300">123456</b>）体验普通成员视角</div>
+                <div className="flex items-start gap-1.5"><ICheck size={13} className="mt-0.5 shrink-0 text-emerald-500" /> 登录成功后 25 天内本机免登录；首位注册用户自动成为<b className="text-slate-600 dark:text-slate-300">超级管理员</b>。</div>
+                <div className="mt-1 flex items-start gap-1.5"><IShieldStar size={13} className="mt-0.5 shrink-0 text-brandv" /> 管理后台：<kbd className="rounded bg-white px-1 font-mono text-[10.5px] shadow-sm dark:bg-night3">Ctrl + Shift + M</kbd> 唤出</div>
+                <div className="mt-1 flex items-start gap-1.5"><IWifi size={13} className="mt-0.5 shrink-0 text-brandv" /> 体验多用户实时对话：请再开一个窗口（或无痕窗口）注册另一个姓名。</div>
               </div>
             </div>
           </div>
           <div className="mt-4 text-center font-mono text-[10.5px] tracking-wider text-slate-500/70">
-            局域网免安装 · 数据本地存储 · 免费 Cloudflare 额度即可运行
+            数据真实存储于本机 · 多会话 BroadcastChannel 实时互联 · WebRTC 直连通话
           </div>
         </div>
       </div>
